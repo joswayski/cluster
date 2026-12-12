@@ -1,5 +1,6 @@
 pub mod bollard_impl;
 pub mod memory;
+pub mod oci;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -73,3 +74,4 @@ pub trait ContainerRuntime: Send + Sync {
 
 pub use bollard_impl::BollardRuntime;
 pub use memory::MemoryRuntime;
+pub use oci::OciRuntime;

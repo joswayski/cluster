@@ -211,203 +211,131 @@ ${lines.map(([v, w, fill]) => `<rect x="0.25" y="${v}" width="${w}" height="0.09
 
 const ZONE_RADIUS = 0.7;
 const LABEL_AHEAD = 0.6;
-// Rows: external state & AWS at the back, then three rows in the main zones.
+// Rows: shared state at the back, then three rows across the main cluster topology.
 const R0 = -7.2;
 const [R1, R2, R3] = [2.2, 9.4, 16.6];
-// Columns: GitHub/CI (two), cluster nodes (1..N), edge/access, people.
-const [G1, G2, K, E, P] = [1.8, 7.4, 16.4, 25.6, 34.0];
-const [DISPATCH, APPLY, CL, CR, SERVICES] = [10.0, 4.6, 12.8, 20.0, -2.3];
+// Columns: CLI & manifest, identical 1..N cluster nodes, daemonless OCI workloads.
+const [C_CLI, C_NODE, C_WORK] = [3.6, 15.6, 27.6];
+const [BUS_L, BUS_R, STATE_BUS] = [10.4, 21.4, -2.8];
 const LABELLED = R0 + 2.9;
-const SERVICE_X = [G2, 13.8, 20.4, 27.0, 33.6];
+const STATE_X = [10.4, 21.4];
 
 const zones = [
-  { name: "GITHUB · CI", x: -2, y: 0, w: 13.0, d: 21.4, accent: "#A9A3E0" },
-  { name: "CLUSTER NODES · 1..N", x: 12.0, y: 0, w: 8.8, d: 21.4, accent: "#8FAA66" },
-  { name: "EDGE & ACCESS", x: 21.8, y: 0, w: 7.6, d: 21.4, accent: "#D9734F" },
-  { name: "PEOPLE", x: 30.6, y: 0, w: 7.0, d: 21.4, accent: "#F1EDE4" },
-  { name: "STATE & AWS", x: 3.8, y: -10.4, w: 33.6, d: 6.4, accent: "#8DB8DC", above: true },
+  { name: "OPERATOR · CLI", x: -0.6, y: 0, w: 8.6, d: 21.4, accent: "#F1EDE4" },
+  { name: "CLUSTER NODES · 1..N", x: 11.0, y: 0, w: 9.2, d: 21.4, accent: "#8FAA66" },
+  { name: "WORKLOADS · OCI / RUNC", x: 22.8, y: 0, w: 9.8, d: 21.4, accent: "#D9734F" },
+  { name: "SHARED STATE", x: 5.6, y: -10.4, w: 20.6, d: 6.4, accent: "#8DB8DC", above: true },
 ];
 
 const nodes = [
-  { model: "logos", x: G1, y: R1, logo: "github", label: ["App repositories", "caper · captures · …"] },
-  { model: "logos", x: G2, y: R1, logo: "githubactions", label: ["Image CI", "ARM64 images"] },
-  { model: "logos", x: G2, y: R2, logo: "githubactions", label: ["cluster deploy", "rolling · blue-green"] },
-  { model: "logos", x: G2, y: R3, logo: "github", label: ["cluster.toml", "services · routes · cron"] },
-  { model: "server", x: K, y: R1, label: ["cluster node", "Pingora · Podman · 1a"] },
-  { model: "server", x: K, y: R2, label: ["cluster node", "Pingora · Podman · 1b"] },
-  { model: "server", x: K, y: R3, optional: true, label: ["cluster node", "optional 1c · no quorum"] },
-  { model: "logos", x: E, y: R1, logo: "tailscale", logoHeight: 1.5, label: ["Tailscale", "exec · logs · admin"] },
+  { model: "laptop", x: C_CLI, y: R1, label: ["cluster cli", "apply · deploy · rollback"] },
+  { model: "monitor", x: C_CLI, y: R3, label: ["cluster.toml", "services · routes · cron"] },
+  { model: "server", x: C_NODE, y: R1, label: ["Node 1 · leader lease", "Reconciler · Pingora · runc"] },
+  { model: "server", x: C_NODE, y: R2, label: ["Node 2 · peer", "Pingora · local cache · runc"] },
+  { model: "server", x: C_NODE, y: R3, optional: true, label: ["Node N · optional", "scale 1 → N · no quorum"] },
+  { model: "server", x: C_WORK, y: R1, label: ["Blue / Green slots", "ArcSwap cutover · drain"] },
+  { model: "server", x: C_WORK, y: R2, label: ["Containers", "overlayfs · cgroups v2 · netns"] },
+  { model: "server", x: C_WORK, y: R3, optional: true, label: ["Cron runs", "Postgres UNIQUE · timeouts"] },
   {
     model: "logos",
-    x: E,
-    y: R3,
-    logo: "tunnel",
-    logoHeight: 1.45,
-    depth: 0.85,
-    label: ["Cloudflare Tunnel", "cloudflared → Pingora"],
-  },
-  { model: "laptop", x: P, y: R1, label: ["You", "cluster cli"] },
-  { model: "monitor", x: P, y: R3, label: ["Visitors", "HTTP · WebSockets"] },
-  { model: "logos", x: SERVICE_X[0], y: R0, logo: "ecr", logoHeight: 1.5, label: ["Amazon ECR", "ARM64 images"] },
-  {
-    model: "logos",
-    x: SERVICE_X[1],
-    y: R0,
-    logo: "secrets",
-    logoHeight: 1.5,
-    label: ["Secrets Manager", "direct VersionId sync"],
-  },
-  {
-    model: "logos",
-    x: SERVICE_X[2],
-    y: R0,
-    logo: "ses",
-    logoHeight: 1.5,
-    label: ["AWS STS · SES", "per-app IAM creds"],
-  },
-  {
-    model: "logos",
-    x: SERVICE_X[3],
-    y: R0,
-    logo: "valkey",
-    logoHeight: 1.5,
-    label: ["Valkey", "app fanout"],
-  },
-  {
-    model: "logos",
-    x: SERVICE_X[4],
+    x: STATE_X[0],
     y: R0,
     logo: "planetscale",
     logoHeight: 1.5,
-    label: ["PlanetScale", "state · leases · cron"],
+    label: ["PostgreSQL", "state · 15s lease · PgBouncer"],
+  },
+  {
+    model: "logos",
+    x: STATE_X[1],
+    y: R0,
+    logo: "ecr",
+    logoHeight: 1.5,
+    label: ["OCI Registry", "pull layers · verify digests"],
   },
 ];
 
 const edges = [
-  // App push -> Image CI -> Amazon ECR, then triggers cluster deploy.
+  // cluster.toml -> cluster cli -> left bus (desired state + live logs/exec)
   {
     path: [
-      [G1 + 1, R1],
-      [G2 - 1, R1],
+      [C_CLI, R3 - 1.5],
+      [C_CLI, R1 + 2.2],
     ],
+    label: [C_CLI, R2, "manifest"],
   },
   {
     path: [
-      [G2, R1 - 0.6],
-      [G2, LABELLED],
-    ],
-  },
-  {
-    path: [
-      [G2 + 1, R1],
-      [DISPATCH, R1],
-      [DISPATCH, R2],
-      [G2 + 1, R2],
-    ],
-    label: [DISPATCH, (R1 + R2) / 2, "deploy"],
-  },
-  // cluster deploy reads cluster.toml and writes desired state; nodes reconcile on 1s rev poll.
-  {
-    path: [
-      [G2 - 1, R2],
-      [APPLY, R2],
-      [APPLY, R3],
-      [G2 - 1, R3],
-    ],
-    label: [APPLY, (R2 + R3) / 2, "apply"],
-  },
-  {
-    path: [
-      [G2 + 1, R3],
-      [CL, R3],
+      [C_CLI + 1.6, R1],
+      [BUS_L, R1],
     ],
     arrow: false,
-    label: [11.4, R3, "reconcile"],
+    label: [7.8, R1, "deploy / exec"],
   },
-  // Left bus feeds all 1..N cluster nodes.
+  // Left bus feeds all 1..N nodes
   {
     path: [
-      [CL, R1],
-      [CL, R3],
+      [BUS_L, R1],
+      [BUS_L, R3],
     ],
     arrow: false,
   },
   ...[R1, R2, R3].map((y) => ({
     path: [
-      [CL, y],
-      [K - 1.4, y],
+      [BUS_L, y],
+      [C_NODE - 1.5, y],
     ],
   })),
-  // Right bus connects Tailscale admin and Cloudflare Tunnel to Pingora on every node.
+  // Right bus connects Pingora + daemonless runc on every node to containers, slots, and cron runs
   {
     path: [
-      [CR, R1],
-      [CR, R3],
+      [BUS_R, R1],
+      [BUS_R, R3],
     ],
     arrow: false,
   },
   ...[R1, R2, R3].map((y) => ({
     path: [
-      [CR, y],
-      [K + 1.4, y],
+      [C_NODE + 1.5, y],
+      [BUS_R, y],
+    ],
+    arrow: false,
+  })),
+  ...[R1, R2, R3].map((y) => ({
+    path: [
+      [BUS_R, y],
+      [C_WORK - 1.5, y],
     ],
   })),
+  // Nodes sync state/leases with PostgreSQL and pull layers directly from OCI Registry
   {
     path: [
-      [P - 1.5, R1],
-      [E + 1, R1],
-    ],
-  },
-  {
-    path: [
-      [E - 1, R1],
-      [CR, R1],
+      [C_NODE, R1 - 1.2],
+      [C_NODE, STATE_BUS],
     ],
     arrow: false,
   },
   {
     path: [
-      [P - 1.6, R3],
-      [E + 1.1, R3],
-    ],
-  },
-  {
-    path: [
-      [E - 1.1, R3],
-      [CR, R3],
+      [STATE_X[0], STATE_BUS],
+      [STATE_X[1], STATE_BUS],
     ],
     arrow: false,
+    label: [13.0, STATE_BUS, "1s poll · leases"],
   },
-  // Nodes connect straight to PlanetScale (state, leases, cron locks) and AWS services.
-  {
+  ...STATE_X.map((x) => ({
     path: [
-      [K, R1 - 1.2],
-      [K, SERVICES],
-    ],
-    arrow: false,
-  },
-  {
-    path: [
-      [SERVICE_X[0], SERVICES],
-      [SERVICE_X.at(-1), SERVICES],
-    ],
-    arrow: false,
-  },
-  ...SERVICE_X.slice(1).map((x) => ({
-    path: [
-      [x, SERVICES],
+      [x, STATE_BUS],
       [x, LABELLED],
     ],
   })),
 ];
 
 const junctions = [
-  [DISPATCH, R1],
-  [CL, R3],
-  [CR, R1],
-  [CR, R3],
-  [G2, SERVICES],
-  [K, SERVICES],
+  [BUS_L, R1],
+  [BUS_R, R1],
+  [BUS_R, R2],
+  [BUS_R, R3],
+  [C_NODE, STATE_BUS],
 ];
 
 const layers = { zones: [], edges: [], models: [], labels: [] };

@@ -1,0 +1,1643 @@
+use crate::{
+    ContainerInspect, ContainerRuntime, ContainerSpec, ExecStreams, LogStream, StartedContainer,
+};
+use anyhow::{Context, anyhow};
+use async_trait::async_trait;
+use bytes::Bytes;
+use flate2::read::GzDecoder;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::net::{IpAddr, TcpListener};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, Ordering};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tracing::{debug, info, warn};
+
+const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
+    application/vnd.docker.distribution.manifest.list.v2+json, \
+    application/vnd.oci.image.manifest.v1+json, \
+    application/vnd.docker.distribution.manifest.v2+json";
+
+const BRIDGE_NAME: &str = "cluster0";
+const BRIDGE_CIDR: &str = "10.88.0.1/16";
+const BRIDGE_GW: &str = "10.88.0.1";
+const BRIDGE_SUBNET: &str = "10.88.0.0/16";
+
+/// Zero-daemon Linux OCI container runtime backed directly by `runc` (or `crun`),
+/// kernel `overlayfs`, and a lightweight Linux bridge (`cluster0`) + `veth` + `iptables`.
+/// Eliminates `dockerd`, `containerd`, `docker-proxy`, and `podman` completely (0 MiB idle daemon RAM).
+pub struct OciRuntime {
+    root_dir: PathBuf,
+    runc_bin: String,
+    runc_root: PathBuf,
+    http: reqwest::Client,
+    pull_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    next_ip_octet: AtomicU16,
+    next_host_port: AtomicU16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredImageConfig {
+    #[serde(default)]
+    entrypoint: Vec<String>,
+    #[serde(default)]
+    cmd: Vec<String>,
+    #[serde(default)]
+    env: Vec<String>,
+    #[serde(default)]
+    working_dir: String,
+    #[serde(default)]
+    user: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ContainerMeta {
+    container_id: String,
+    service_name: String,
+    image: String,
+    container_ip: String,
+    bind_ip: String,
+    container_port: Option<i32>,
+    host_port: Option<i32>,
+    netns: String,
+    veth_host: String,
+    cgroup_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedImageRef {
+    registry: String,
+    repository: String,
+    reference: String,
+}
+
+impl OciRuntime {
+    pub fn new(root_dir: impl Into<PathBuf>, runc_bin: impl Into<String>) -> anyhow::Result<Self> {
+        let root_dir = root_dir.into();
+        for sub in ["blobs", "images", "containers"] {
+            fs::create_dir_all(root_dir.join(sub))
+                .with_context(|| format!("creating OCI runtime directory {sub}"))?;
+        }
+        let runc_root = PathBuf::from("/run/cluster-runc");
+        let _ = fs::create_dir_all(&runc_root);
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(300))
+            .build()
+            .context("building OCI HTTP client")?;
+
+        // Pick a non-colliding starting IP offset from existing container metadata.
+        let mut max_ip_idx: u16 = 1;
+        if let Ok(entries) = fs::read_dir(root_dir.join("containers")) {
+            for entry in entries.flatten() {
+                if let Ok(raw) = fs::read_to_string(entry.path().join("meta.json"))
+                    && let Ok(meta) = serde_json::from_str::<ContainerMeta>(&raw)
+                    && let Some(idx) = ip_to_offset(&meta.container_ip)
+                {
+                    max_ip_idx = max_ip_idx.max(idx);
+                }
+            }
+        }
+
+        Ok(Self {
+            root_dir,
+            runc_bin: runc_bin.into(),
+            runc_root,
+            http,
+            pull_locks: Mutex::new(HashMap::new()),
+            next_ip_octet: AtomicU16::new(max_ip_idx.saturating_add(1)),
+            next_host_port: AtomicU16::new(30000),
+        })
+    }
+
+    /// Detects `crun` or `runc` on `PATH` / standard system paths.
+    pub fn find_oci_binary() -> Option<String> {
+        for candidate in [
+            "crun",
+            "/usr/bin/crun",
+            "runc",
+            "/usr/bin/runc",
+            "/usr/sbin/runc",
+            "/usr/local/bin/runc",
+        ] {
+            if std::process::Command::new(candidate)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Some(candidate.to_string());
+            }
+        }
+        None
+    }
+
+    fn image_key(image: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(image.as_bytes());
+        hex_encode(&hasher.finalize()[..16])
+    }
+
+    fn image_dir(&self, key: &str) -> PathBuf {
+        self.root_dir.join("images").join(key)
+    }
+
+    fn container_dir(&self, container_id: &str) -> PathBuf {
+        self.root_dir.join("containers").join(container_id)
+    }
+
+    fn lock_for_image(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.pull_locks.lock().unwrap();
+        map.entry(key.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    async fn registry_auth_header(
+        &self,
+        parsed: &ParsedImageRef,
+    ) -> anyhow::Result<Option<String>> {
+        if parsed.registry.contains(".dkr.ecr.") && parsed.registry.ends_with(".amazonaws.com") {
+            let sdk_cfg = aws_config::load_from_env().await;
+            let ecr = aws_sdk_ecr::Client::new(&sdk_cfg);
+            let resp = ecr
+                .get_authorization_token()
+                .send()
+                .await
+                .context("fetching AWS ECR authorization token")?;
+            let token_b64 = resp
+                .authorization_data()
+                .first()
+                .and_then(|d| d.authorization_token())
+                .ok_or_else(|| anyhow!("empty ECR authorization token"))?;
+            return Ok(Some(format!("Basic {token_b64}")));
+        }
+
+        // Anonymous Bearer challenge for public registries (Docker Hub / GHCR).
+        let probe_url = format!(
+            "https://{}/v2/{}/manifests/{}",
+            parsed.registry, parsed.repository, parsed.reference
+        );
+        let resp = self
+            .http
+            .head(&probe_url)
+            .header("Accept", MANIFEST_ACCEPT)
+            .send()
+            .await?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(None);
+        }
+        let Some(www) = resp
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Ok(None);
+        };
+        let Some(token_url) = parse_bearer_challenge(www) else {
+            return Ok(None);
+        };
+        let token_resp: serde_json::Value = self
+            .http
+            .get(&token_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let token = token_resp
+            .get("token")
+            .or_else(|| token_resp.get("access_token"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("registry token response missing token field"))?;
+        Ok(Some(format!("Bearer {token}")))
+    }
+
+    async fn fetch_json(
+        &self,
+        url: &str,
+        auth: Option<&str>,
+        accept: Option<&str>,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut req = self.http.get(url);
+        if let Some(a) = auth {
+            req = req.header(reqwest::header::AUTHORIZATION, a);
+        }
+        if let Some(acc) = accept {
+            req = req.header(reqwest::header::ACCEPT, acc);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?
+            .error_for_status()
+            .with_context(|| format!("HTTP error fetching {url}"))?;
+        resp.json()
+            .await
+            .with_context(|| format!("parsing JSON from {url}"))
+    }
+
+    async fn download_blob_cached(
+        &self,
+        parsed: &ParsedImageRef,
+        auth: Option<&str>,
+        digest: &str,
+    ) -> anyhow::Result<PathBuf> {
+        let clean_digest = digest.replace(':', "_");
+        let blob_path = self.root_dir.join("blobs").join(&clean_digest);
+        if blob_path.exists() {
+            return Ok(blob_path);
+        }
+
+        let url = format!(
+            "https://{}/v2/{}/blobs/{}",
+            parsed.registry, parsed.repository, digest
+        );
+        let mut req = self.http.get(&url);
+        if let Some(a) = auth {
+            req = req.header(reqwest::header::AUTHORIZATION, a);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("GET blob {digest}"))?
+            .error_for_status()
+            .with_context(|| format!("HTTP error fetching blob {digest}"))?;
+
+        let tmp = self
+            .root_dir
+            .join("blobs")
+            .join(format!("{clean_digest}.{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let data = chunk?;
+            file.write_all(&data).await?;
+        }
+        file.flush().await?;
+        drop(file);
+        fs::rename(&tmp, &blob_path)?;
+        Ok(blob_path)
+    }
+
+    async fn ensure_image_unpacked(
+        &self,
+        image: &str,
+    ) -> anyhow::Result<(PathBuf, StoredImageConfig)> {
+        let key = Self::image_key(image);
+        let lock = self.lock_for_image(&key);
+        let _guard = lock.lock().await;
+
+        let dir = self.image_dir(&key);
+        let rootfs = dir.join("rootfs");
+        let cfg_path = dir.join("config.json");
+        if rootfs.exists() && cfg_path.exists() {
+            let cfg: StoredImageConfig = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
+            return Ok((rootfs, cfg));
+        }
+
+        let parsed = parse_image_ref(image)?;
+        let auth = self.registry_auth_header(&parsed).await?;
+
+        let manifest_url = format!(
+            "https://{}/v2/{}/manifests/{}",
+            parsed.registry, parsed.repository, parsed.reference
+        );
+        let mut manifest = self
+            .fetch_json(&manifest_url, auth.as_deref(), Some(MANIFEST_ACCEPT))
+            .await?;
+
+        // Resolve multi-arch OCI Index / Docker Manifest List to host architecture.
+        if let Some(manifests) = manifest.get("manifests").and_then(|m| m.as_array()) {
+            let target_arch = host_oci_arch();
+            let chosen = manifests
+                .iter()
+                .find(|m| {
+                    let p = m.get("platform");
+                    p.and_then(|x| x.get("os")).and_then(|v| v.as_str()) == Some("linux")
+                        && p.and_then(|x| x.get("architecture"))
+                            .and_then(|v| v.as_str())
+                            == Some(target_arch)
+                })
+                .and_then(|m| m.get("digest"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    anyhow!("no linux/{target_arch} manifest found in image index for {image}")
+                })?;
+            let sub_url = format!(
+                "https://{}/v2/{}/manifests/{}",
+                parsed.registry, parsed.repository, chosen
+            );
+            manifest = self
+                .fetch_json(&sub_url, auth.as_deref(), Some(MANIFEST_ACCEPT))
+                .await?;
+        }
+
+        let config_digest = manifest
+            .pointer("/config/digest")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("image manifest missing config.digest for {image}"))?;
+        let config_blob = self
+            .download_blob_cached(&parsed, auth.as_deref(), config_digest)
+            .await?;
+        let config_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&config_blob)?)?;
+        let img_cfg = parse_image_config(&config_json);
+
+        let layers = manifest
+            .get("layers")
+            .and_then(|l| l.as_array())
+            .ok_or_else(|| anyhow!("image manifest missing layers for {image}"))?;
+
+        let mut layer_paths = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let digest = layer
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("layer missing digest in {image}"))?;
+            let path = self
+                .download_blob_cached(&parsed, auth.as_deref(), digest)
+                .await?;
+            layer_paths.push(path);
+        }
+
+        // Assemble layers sequentially into a cached read-only base rootfs on a blocking thread.
+        let staging = self
+            .root_dir
+            .join("images")
+            .join(format!("{key}.{}.staging", uuid::Uuid::new_v4()));
+        let staging_rootfs = staging.join("rootfs");
+        fs::create_dir_all(&staging_rootfs)?;
+        let staging_rootfs_clone = staging_rootfs.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            for blob in layer_paths {
+                apply_oci_layer(&blob, &staging_rootfs_clone)
+                    .with_context(|| format!("applying OCI layer {}", blob.display()))?;
+            }
+            Ok(())
+        })
+        .await??;
+
+        fs::write(
+            staging.join("config.json"),
+            serde_json::to_vec_pretty(&img_cfg)?,
+        )?;
+        fs::write(staging.join("image.ref"), image.as_bytes())?;
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::rename(&staging, &dir)?;
+        info!(image, key, "unpacked OCI image rootfs");
+        Ok((rootfs, img_cfg))
+    }
+
+    async fn ensure_bridge(&self) -> anyhow::Result<()> {
+        // Create bridge `cluster0` (10.88.0.1/16) idempotently.
+        let exists = Command::new("ip")
+            .args(["link", "show", BRIDGE_NAME])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+        if !exists {
+            run_cmd(
+                "ip",
+                &["link", "add", "name", BRIDGE_NAME, "type", "bridge"],
+            )
+            .await?;
+            run_cmd("ip", &["addr", "add", BRIDGE_CIDR, "dev", BRIDGE_NAME]).await?;
+        }
+        run_cmd("ip", &["link", "set", BRIDGE_NAME, "up"]).await?;
+        let _ = fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n");
+        let _ = fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", b"1\n");
+
+        // Ensure outbound internet NAT and FORWARD acceptance (critical if Docker previously set FORWARD=DROP).
+        ensure_iptables(&[
+            "-t",
+            "nat",
+            "-A",
+            "POSTROUTING",
+            "-s",
+            BRIDGE_SUBNET,
+            "!",
+            "-o",
+            BRIDGE_NAME,
+            "-j",
+            "MASQUERADE",
+        ])
+        .await?;
+        ensure_iptables(&[
+            "-t",
+            "nat",
+            "-A",
+            "POSTROUTING",
+            "-s",
+            BRIDGE_SUBNET,
+            "-d",
+            BRIDGE_SUBNET,
+            "-j",
+            "MASQUERADE",
+        ])
+        .await?;
+        ensure_iptables(&["-A", "FORWARD", "-i", BRIDGE_NAME, "-j", "ACCEPT"]).await?;
+        ensure_iptables(&["-A", "FORWARD", "-o", BRIDGE_NAME, "-j", "ACCEPT"]).await?;
+        Ok(())
+    }
+
+    fn allocate_ip(&self) -> String {
+        let mut used: HashSet<String> = HashSet::new();
+        if let Ok(entries) = fs::read_dir(self.root_dir.join("containers")) {
+            for entry in entries.flatten() {
+                if let Ok(raw) = fs::read_to_string(entry.path().join("meta.json"))
+                    && let Ok(meta) = serde_json::from_str::<ContainerMeta>(&raw)
+                {
+                    used.insert(meta.container_ip);
+                }
+            }
+        }
+        for _ in 0..60_000 {
+            let mut n = self.next_ip_octet.fetch_add(1, Ordering::Relaxed);
+            if !(2..=65_000).contains(&n) {
+                self.next_ip_octet.store(2, Ordering::Relaxed);
+                n = 2;
+            }
+            let ip = format!("10.88.{}.{}", (n / 254), (n % 254) + 1);
+            if ip != BRIDGE_GW && !used.contains(&ip) {
+                return ip;
+            }
+        }
+        "10.88.250.2".to_string()
+    }
+
+    fn allocate_host_port(&self, bind_ip: &str) -> anyhow::Result<i32> {
+        let mut used: HashSet<i32> = HashSet::new();
+        if let Ok(entries) = fs::read_dir(self.root_dir.join("containers")) {
+            for entry in entries.flatten() {
+                if let Ok(raw) = fs::read_to_string(entry.path().join("meta.json"))
+                    && let Ok(meta) = serde_json::from_str::<ContainerMeta>(&raw)
+                    && let Some(p) = meta.host_port
+                {
+                    used.insert(p);
+                }
+            }
+        }
+        let ip: IpAddr = bind_ip.parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        for _ in 0..10_000 {
+            let mut p = self.next_host_port.fetch_add(1, Ordering::Relaxed);
+            if !(30000..=39999).contains(&p) {
+                self.next_host_port.store(30000, Ordering::Relaxed);
+                p = 30000;
+            }
+            if used.contains(&i32::from(p)) {
+                continue;
+            }
+            if TcpListener::bind((ip, p)).is_ok() {
+                return Ok(i32::from(p));
+            }
+        }
+        Err(anyhow!("no free ephemeral host port in 30000..=39999"))
+    }
+
+    async fn setup_container_network(
+        &self,
+        short_id: &str,
+        container_ip: &str,
+        bind_ip: &str,
+        container_port: Option<i32>,
+        host_port: Option<i32>,
+    ) -> anyhow::Result<(String, String)> {
+        self.ensure_bridge().await?;
+        let netns = format!("cl-{short_id}");
+        let veth_host = format!("vh{short_id}");
+        let veth_peer = format!("vp{short_id}");
+
+        let _ = Command::new("ip")
+            .args(["netns", "delete", &netns])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let _ = Command::new("ip")
+            .args(["link", "delete", &veth_host])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+
+        run_cmd("ip", &["netns", "add", &netns]).await?;
+        run_cmd(
+            "ip",
+            &[
+                "link", "add", &veth_host, "type", "veth", "peer", "name", &veth_peer,
+            ],
+        )
+        .await?;
+        run_cmd("ip", &["link", "set", &veth_host, "master", BRIDGE_NAME]).await?;
+        run_cmd("ip", &["link", "set", &veth_host, "up"]).await?;
+        run_cmd("ip", &["link", "set", &veth_peer, "netns", &netns]).await?;
+        run_cmd(
+            "ip",
+            &["netns", "exec", &netns, "ip", "link", "set", "lo", "up"],
+        )
+        .await?;
+        run_cmd(
+            "ip",
+            &[
+                "netns", "exec", &netns, "ip", "link", "set", &veth_peer, "name", "eth0",
+            ],
+        )
+        .await?;
+        let ip_cidr = format!("{container_ip}/16");
+        run_cmd(
+            "ip",
+            &[
+                "netns", "exec", &netns, "ip", "addr", "add", &ip_cidr, "dev", "eth0",
+            ],
+        )
+        .await?;
+        run_cmd(
+            "ip",
+            &["netns", "exec", &netns, "ip", "link", "set", "eth0", "up"],
+        )
+        .await?;
+        run_cmd(
+            "ip",
+            &[
+                "netns", "exec", &netns, "ip", "route", "add", "default", "via", BRIDGE_GW,
+            ],
+        )
+        .await?;
+
+        if let (Some(cport), Some(hport)) = (container_port, host_port) {
+            let hport_s = hport.to_string();
+            let dest = format!("{container_ip}:{cport}");
+            ensure_iptables(&[
+                "-t",
+                "nat",
+                "-A",
+                "PREROUTING",
+                "-d",
+                bind_ip,
+                "-p",
+                "tcp",
+                "--dport",
+                &hport_s,
+                "-j",
+                "DNAT",
+                "--to-destination",
+                &dest,
+            ])
+            .await?;
+            ensure_iptables(&[
+                "-t",
+                "nat",
+                "-A",
+                "OUTPUT",
+                "-d",
+                bind_ip,
+                "-p",
+                "tcp",
+                "--dport",
+                &hport_s,
+                "-j",
+                "DNAT",
+                "--to-destination",
+                &dest,
+            ])
+            .await?;
+        }
+
+        Ok((netns, veth_host))
+    }
+
+    async fn teardown_container_network(&self, meta: &ContainerMeta) {
+        if let (Some(cport), Some(hport)) = (meta.container_port, meta.host_port) {
+            let hport_s = hport.to_string();
+            let dest = format!("{}:{cport}", meta.container_ip);
+            let _ = Command::new("iptables")
+                .args([
+                    "-t",
+                    "nat",
+                    "-D",
+                    "PREROUTING",
+                    "-d",
+                    &meta.bind_ip,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    &hport_s,
+                    "-j",
+                    "DNAT",
+                    "--to-destination",
+                    &dest,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            let _ = Command::new("iptables")
+                .args([
+                    "-t",
+                    "nat",
+                    "-D",
+                    "OUTPUT",
+                    "-d",
+                    &meta.bind_ip,
+                    "-p",
+                    "tcp",
+                    "--dport",
+                    &hport_s,
+                    "-j",
+                    "DNAT",
+                    "--to-destination",
+                    &dest,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        let _ = Command::new("ip")
+            .args(["link", "delete", &meta.veth_host])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let _ = Command::new("ip")
+            .args(["netns", "delete", &meta.netns])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+
+    async fn runc_state(&self, container_id: &str) -> Option<serde_json::Value> {
+        let out = Command::new(&self.runc_bin)
+            .arg("--root")
+            .arg(&self.runc_root)
+            .args(["state", container_id])
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&out.stdout).ok()
+    }
+}
+
+#[async_trait]
+impl ContainerRuntime for OciRuntime {
+    async fn pull_image(&self, image: &str) -> anyhow::Result<()> {
+        let _ = self.ensure_image_unpacked(image).await?;
+        Ok(())
+    }
+
+    async fn start_container(&self, spec: &ContainerSpec) -> anyhow::Result<StartedContainer> {
+        let (base_rootfs, img_cfg) = self.ensure_image_unpacked(&spec.image).await?;
+
+        let short_id: String = spec
+            .instance_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .rev()
+            .take(8)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let short_id = if short_id.len() < 4 {
+            uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
+        } else {
+            short_id.to_ascii_lowercase()
+        };
+        let container_id = format!("cluster-{}", spec.instance_id);
+        let dir = self.container_dir(&container_id);
+        let upper = dir.join("upper");
+        let work = dir.join("work");
+        let merged = dir.join("merged");
+        fs::create_dir_all(&upper)?;
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(&merged)?;
+
+        // Mount instant copy-on-write overlayfs over the shared read-only base rootfs.
+        let mount_opts = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            base_rootfs.display(),
+            upper.display(),
+            work.display()
+        );
+        run_cmd(
+            "mount",
+            &[
+                "-t",
+                "overlay",
+                "overlay",
+                "-o",
+                &mount_opts,
+                &merged.to_string_lossy(),
+            ],
+        )
+        .await?;
+
+        let container_ip = self.allocate_ip();
+        let host_port = match spec.container_port {
+            Some(_) => Some(self.allocate_host_port(&spec.bind_ip)?),
+            None => None,
+        };
+        let (netns, veth_host) = match self
+            .setup_container_network(
+                &short_id,
+                &container_ip,
+                &spec.bind_ip,
+                spec.container_port,
+                host_port,
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = Command::new("umount")
+                    .args(["-l", &merged.to_string_lossy()])
+                    .status()
+                    .await;
+                let _ = fs::remove_dir_all(&dir);
+                return Err(err);
+            }
+        };
+
+        // Write `/etc/hosts` (with CoreDNS-free `depends_on` mappings) and `/etc/resolv.conf`.
+        let hosts_path = dir.join("hosts");
+        let mut hosts_body =
+            format!("127.0.0.1\tlocalhost\n::1\tlocalhost\n{container_ip}\t{container_id}\n");
+        for extra in &spec.extra_hosts {
+            if let Some((name, ip)) = extra.split_once(':') {
+                hosts_body.push_str(&format!("{ip}\t{name}\n"));
+            }
+        }
+        fs::write(&hosts_path, hosts_body)?;
+
+        let resolv_path = dir.join("resolv.conf");
+        write_resolv_conf(&resolv_path)?;
+
+        // Build final argv: Entrypoint + (override command if given, else image Cmd).
+        let mut args = img_cfg.entrypoint.clone();
+        if !spec.command.is_empty() {
+            args.extend(spec.command.clone());
+        } else {
+            args.extend(img_cfg.cmd.clone());
+        }
+        if args.is_empty() {
+            return Err(anyhow!(
+                "image '{}' has no entrypoint/cmd and no command override",
+                spec.image
+            ));
+        }
+
+        // Merge image env with service env overrides (service env wins).
+        let mut env_map: BTreeMap<String, String> = BTreeMap::new();
+        env_map.insert(
+            "PATH".into(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        );
+        for entry in &img_cfg.env {
+            if let Some((k, v)) = entry.split_once('=') {
+                env_map.insert(k.to_string(), v.to_string());
+            }
+        }
+        for (k, v) in &spec.env {
+            env_map.insert(k.clone(), v.clone());
+        }
+        let env_vec: Vec<String> = env_map
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+
+        let (uid, gid) = resolve_user_ids(&base_rootfs, &img_cfg.user);
+        let cwd = if img_cfg.working_dir.trim().is_empty() {
+            "/".to_string()
+        } else {
+            img_cfg.working_dir.clone()
+        };
+
+        let cgroup_path = format!("/cluster/{container_id}");
+        let mut mounts = vec![
+            serde_json::json!({ "destination": "/proc", "type": "proc", "source": "proc" }),
+            serde_json::json!({
+                "destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+                "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]
+            }),
+            serde_json::json!({
+                "destination": "/dev/pts", "type": "devpts", "source": "devpts",
+                "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]
+            }),
+            serde_json::json!({
+                "destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+                "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]
+            }),
+            serde_json::json!({
+                "destination": "/sys", "type": "sysfs", "source": "sysfs",
+                "options": ["nosuid", "noexec", "nodev", "ro"]
+            }),
+            serde_json::json!({
+                "destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
+                "options": ["nosuid", "nodev", "mode=1777", "size=65536k"]
+            }),
+            serde_json::json!({
+                "destination": "/etc/hosts", "type": "bind", "source": hosts_path,
+                "options": ["rbind", "ro"]
+            }),
+            serde_json::json!({
+                "destination": "/etc/resolv.conf", "type": "bind", "source": resolv_path,
+                "options": ["rbind", "ro"]
+            }),
+        ];
+        if let Some(scratch) = &spec.scratch_dir {
+            fs::create_dir_all(scratch)?;
+            mounts.push(serde_json::json!({
+                "destination": "/var/tmp/scratch",
+                "type": "bind",
+                "source": scratch,
+                "options": ["rbind", "rw"]
+            }));
+        }
+
+        // Convert cgroups v2 CPU weight (1..=10000, default 100) to OCI cpu.shares (~1024 default).
+        let cpu_shares = ((i64::from(spec.cpu_weight) * 1024) / 100).clamp(2, 262_144);
+        let mem_limit = i64::from(spec.memory_mb) * 1024 * 1024;
+        let netns_path = format!("/var/run/netns/{netns}");
+
+        let oci_config = serde_json::json!({
+            "ociVersion": "1.0.2",
+            "process": {
+                "terminal": false,
+                "user": { "uid": uid, "gid": gid },
+                "args": args,
+                "env": env_vec,
+                "cwd": cwd,
+                "capabilities": {
+                    "bounding": ["CAP_NET_BIND_SERVICE"],
+                    "effective": ["CAP_NET_BIND_SERVICE"],
+                    "permitted": ["CAP_NET_BIND_SERVICE"]
+                },
+                "noNewPrivileges": true
+            },
+            "root": {
+                "path": merged,
+                "readonly": false
+            },
+            "hostname": container_id,
+            "mounts": mounts,
+            "linux": {
+                "cgroupsPath": cgroup_path,
+                "resources": {
+                    "memory": { "limit": mem_limit },
+                    "cpu": { "shares": cpu_shares }
+                },
+                "namespaces": [
+                    { "type": "pid" },
+                    { "type": "ipc" },
+                    { "type": "uts" },
+                    { "type": "mount" },
+                    { "type": "cgroup" },
+                    { "type": "network", "path": netns_path }
+                ],
+                "maskedPaths": [
+                    "/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats",
+                    "/proc/timer_list", "/proc/timer_stats", "/proc/sched_debug", "/sys/firmware"
+                ],
+                "readonlyPaths": [
+                    "/proc/asound", "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"
+                ]
+            }
+        });
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec_pretty(&oci_config)?,
+        )?;
+
+        let meta = ContainerMeta {
+            container_id: container_id.clone(),
+            service_name: spec.service_name.clone(),
+            image: spec.image.clone(),
+            container_ip,
+            bind_ip: spec.bind_ip.clone(),
+            container_port: spec.container_port,
+            host_port,
+            netns,
+            veth_host,
+            cgroup_path,
+        };
+        fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
+
+        let log_path = dir.join("app.log");
+        let log_out = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        let log_err = log_out.try_clone()?;
+
+        // `runc create` spawns the isolated app process inheriting `app.log` as stdout/stderr,
+        // then exits immediately (0 MiB shim overhead). `runc start` unblocks it.
+        let create_status = Command::new(&self.runc_bin)
+            .arg("--root")
+            .arg(&self.runc_root)
+            .args(["create", "--bundle"])
+            .arg(&dir)
+            .arg(&container_id)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err))
+            .status()
+            .await
+            .with_context(|| format!("running {} create for {container_id}", self.runc_bin))?;
+        if !create_status.success() {
+            let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
+            self.teardown_container_network(&meta).await;
+            let _ = Command::new("umount")
+                .args(["-l", &merged.to_string_lossy()])
+                .status()
+                .await;
+            let _ = fs::remove_dir_all(&dir);
+            return Err(anyhow!(
+                "{} create failed for {container_id} (status {create_status}): {log_tail}",
+                self.runc_bin
+            ));
+        }
+
+        let start_out = Command::new(&self.runc_bin)
+            .arg("--root")
+            .arg(&self.runc_root)
+            .args(["start", &container_id])
+            .output()
+            .await
+            .with_context(|| format!("running {} start for {container_id}", self.runc_bin))?;
+        if !start_out.status.success() {
+            let stderr = String::from_utf8_lossy(&start_out.stderr);
+            let _ = self.stop_and_remove(&container_id, 1).await;
+            return Err(anyhow!(
+                "{} start failed for {container_id}: {stderr}",
+                self.runc_bin
+            ));
+        }
+
+        info!(
+            container_id,
+            service = %spec.service_name,
+            ip = %meta.container_ip,
+            ?host_port,
+            runtime = %self.runc_bin,
+            "started container (daemonless OCI)"
+        );
+        Ok(StartedContainer {
+            container_id,
+            host_port,
+        })
+    }
+
+    async fn inspect_container(&self, container_id: &str) -> anyhow::Result<ContainerInspect> {
+        let dir = self.container_dir(container_id);
+        let meta: Option<ContainerMeta> = fs::read_to_string(dir.join("meta.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let host_port = meta.as_ref().and_then(|m| m.host_port);
+
+        let state = self.runc_state(container_id).await;
+        let running = state
+            .as_ref()
+            .and_then(|s| s.get("status"))
+            .and_then(|v| v.as_str())
+            == Some("running");
+
+        let mut oom_killed = false;
+        if let Some(m) = &meta {
+            let events_path = format!("/sys/fs/cgroup{}/memory.events", m.cgroup_path);
+            if let Ok(events) = fs::read_to_string(&events_path) {
+                for line in events.lines() {
+                    if let Some(val) = line.strip_prefix("oom_kill ")
+                        && val.trim().parse::<u64>().unwrap_or(0) > 0
+                    {
+                        oom_killed = true;
+                    }
+                }
+            }
+        }
+
+        Ok(ContainerInspect {
+            running,
+            oom_killed,
+            exit_code: if running { None } else { Some(1) },
+            host_port,
+        })
+    }
+
+    async fn stop_and_remove(&self, container_id: &str, grace_seconds: i64) -> anyhow::Result<()> {
+        let _ = Command::new(&self.runc_bin)
+            .arg("--root")
+            .arg(&self.runc_root)
+            .args(["kill", container_id, "SIGTERM"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(grace_seconds.max(1) as u64);
+        while tokio::time::Instant::now() < deadline {
+            match self.runc_state(container_id).await {
+                Some(s) if s.get("status").and_then(|v| v.as_str()) == Some("running") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                _ => break,
+            }
+        }
+
+        let _ = Command::new(&self.runc_bin)
+            .arg("--root")
+            .arg(&self.runc_root)
+            .args(["kill", container_id, "SIGKILL"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let _ = Command::new(&self.runc_bin)
+            .arg("--root")
+            .arg(&self.runc_root)
+            .args(["delete", "--force", container_id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+
+        let dir = self.container_dir(container_id);
+        if let Ok(raw) = fs::read_to_string(dir.join("meta.json"))
+            && let Ok(meta) = serde_json::from_str::<ContainerMeta>(&raw)
+        {
+            self.teardown_container_network(&meta).await;
+        }
+        let merged = dir.join("merged");
+        if merged.exists() {
+            let _ = Command::new("umount")
+                .args(["-l", &merged.to_string_lossy()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        let _ = fs::remove_dir_all(&dir);
+        debug!(container_id, "stopped and removed OCI container");
+        Ok(())
+    }
+
+    async fn tail_logs(&self, container_id: &str, lines: usize) -> anyhow::Result<String> {
+        let log_path = self.container_dir(container_id).join("app.log");
+        if !log_path.exists() {
+            return Ok(String::new());
+        }
+        let content = tokio::fs::read_to_string(&log_path).await?;
+        let all: Vec<&str> = content.lines().collect();
+        let start = all.len().saturating_sub(lines);
+        Ok(all[start..].join("\n"))
+    }
+
+    async fn stream_logs(
+        &self,
+        container_id: &str,
+        tail: usize,
+        follow: bool,
+    ) -> anyhow::Result<LogStream> {
+        let log_path = self.container_dir(container_id).join("app.log");
+        let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<Bytes>>(64);
+        tokio::spawn(async move {
+            let Ok(mut file) = File::open(&log_path) else {
+                return;
+            };
+            let mut raw = String::new();
+            let _ = file.read_to_string(&mut raw);
+            let lines: Vec<&str> = raw.lines().collect();
+            let start = lines.len().saturating_sub(tail);
+            if start < lines.len() {
+                let initial = format!("{}\n", lines[start..].join("\n"));
+                if tx.send(Ok(Bytes::from(initial))).await.is_err() {
+                    return;
+                }
+            }
+            if !follow {
+                return;
+            }
+            let mut pos = file.seek(SeekFrom::End(0)).unwrap_or(0);
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let Ok(mut f) = tokio::fs::File::open(&log_path).await else {
+                    break;
+                };
+                if f.seek(SeekFrom::Start(pos)).await.is_err() {
+                    break;
+                }
+                let mut reader = BufReader::new(f);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    pos += n as u64;
+                    if tx.send(Ok(Bytes::from(line.clone()))).await.is_err() {
+                        return;
+                    }
+                    line.clear();
+                }
+            }
+        });
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Box::pin(stream))
+    }
+
+    async fn exec_interactive(
+        &self,
+        container_id: &str,
+        cmd: Vec<String>,
+        _tty: bool,
+    ) -> anyhow::Result<ExecStreams> {
+        let mut command = Command::new(&self.runc_bin);
+        command
+            .arg("--root")
+            .arg(&self.runc_root)
+            .args(["exec", "-i", container_id])
+            .args(if cmd.is_empty() {
+                vec!["/bin/sh".to_string()]
+            } else {
+                cmd
+            })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = command.spawn().context("spawning runc exec")?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("runc exec missing stdin"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("runc exec missing stdout"))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("runc exec missing stderr"))?;
+
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let tx_err = tx.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stdout.read(&mut buf).await {
+                if n == 0 || tx.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 || tx_err.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(chunk) = rx.recv().await {
+                if writer.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = child.wait().await;
+        });
+
+        Ok(ExecStreams {
+            output: Box::pin(reader),
+            input: Box::pin(stdin),
+        })
+    }
+
+    async fn prune_unused_images(&self, keep_images: &HashSet<String>) -> anyhow::Result<usize> {
+        let keep_keys: HashSet<String> = keep_images.iter().map(|i| Self::image_key(i)).collect();
+        let mut removed = 0usize;
+        let images_dir = self.root_dir.join("images");
+        if let Ok(entries) = fs::read_dir(&images_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !keep_keys.contains(&name) && fs::remove_dir_all(entry.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
+async fn run_cmd(program: &str, args: &[&str]) -> anyhow::Result<()> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .await
+        .with_context(|| format!("executing {program} {}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "{program} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+async fn ensure_iptables(add_args: &[&str]) -> anyhow::Result<()> {
+    let check_args: Vec<&str> = add_args
+        .iter()
+        .map(|&a| if a == "-A" { "-C" } else { a })
+        .collect();
+    let exists = Command::new("iptables")
+        .args(&check_args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    if !exists {
+        run_cmd("iptables", add_args).await?;
+    }
+    Ok(())
+}
+
+fn ip_to_offset(ip: &str) -> Option<u16> {
+    let parts: Vec<u16> = ip.split('.').filter_map(|p| p.parse().ok()).collect();
+    if parts.len() == 4 && parts[0] == 10 && parts[1] == 88 {
+        Some(parts[2] * 254 + parts[3].saturating_sub(1))
+    } else {
+        None
+    }
+}
+
+fn host_oci_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        other => other,
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn parse_image_ref(image: &str) -> anyhow::Result<ParsedImageRef> {
+    let trimmed = image.trim();
+    let (without_digest, digest) = match trimmed.split_once('@') {
+        Some((left, dig)) => (left, Some(dig.to_string())),
+        None => (trimmed, None),
+    };
+
+    let (registry, rest) = match without_digest.split_once('/') {
+        Some((first, tail))
+            if first.contains('.') || first.contains(':') || first == "localhost" =>
+        {
+            (first.to_string(), tail.to_string())
+        }
+        _ => (
+            "registry-1.docker.io".to_string(),
+            if without_digest.contains('/') {
+                without_digest.to_string()
+            } else {
+                format!("library/{without_digest}")
+            },
+        ),
+    };
+
+    let (repository, tag) = match rest.rsplit_once(':') {
+        Some((repo, t)) if !t.contains('/') => (repo.to_string(), t.to_string()),
+        _ => (rest, "latest".to_string()),
+    };
+
+    let reference = digest.unwrap_or(tag);
+    Ok(ParsedImageRef {
+        registry,
+        repository,
+        reference,
+    })
+}
+
+fn parse_bearer_challenge(header: &str) -> Option<String> {
+    let rest = header.strip_prefix("Bearer ")?.trim();
+    let mut realm = None;
+    let mut service = None;
+    let mut scope = None;
+    for part in rest.split(',') {
+        let (k, v) = part.trim().split_once('=')?;
+        let val = v.trim().trim_matches('"');
+        match k.trim() {
+            "realm" => realm = Some(val),
+            "service" => service = Some(val),
+            "scope" => scope = Some(val),
+            _ => {}
+        }
+    }
+    let mut url = realm?.to_string();
+    let mut sep = if url.contains('?') { '&' } else { '?' };
+    if let Some(s) = service {
+        url.push_str(&format!("{sep}service={s}"));
+        sep = '&';
+    }
+    if let Some(sc) = scope {
+        url.push_str(&format!("{sep}scope={sc}"));
+    }
+    Some(url)
+}
+
+fn parse_image_config(doc: &serde_json::Value) -> StoredImageConfig {
+    let cfg = doc.get("config").unwrap_or(doc);
+    let vec_of = |key: &str| -> Vec<String> {
+        cfg.get(key)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    StoredImageConfig {
+        entrypoint: vec_of("Entrypoint"),
+        cmd: vec_of("Cmd"),
+        env: vec_of("Env"),
+        working_dir: cfg
+            .get("WorkingDir")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        user: cfg
+            .get("User")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
+fn apply_oci_layer(blob_path: &Path, rootfs: &Path) -> anyhow::Result<()> {
+    let mut f = File::open(blob_path)?;
+    let mut magic = [0u8; 2];
+    let n = f.read(&mut magic)?;
+    f.seek(SeekFrom::Start(0))?;
+
+    let is_gzip = n == 2 && magic == [0x1f, 0x8b];
+    if is_gzip {
+        let mut archive = tar::Archive::new(GzDecoder::new(f));
+        extract_tar_with_whiteouts(&mut archive, rootfs)
+    } else {
+        let mut archive = tar::Archive::new(f);
+        extract_tar_with_whiteouts(&mut archive, rootfs)
+    }
+}
+
+fn extract_tar_with_whiteouts<R: Read>(
+    archive: &mut tar::Archive<R>,
+    rootfs: &Path,
+) -> anyhow::Result<()> {
+    archive.set_preserve_permissions(true);
+    archive.set_preserve_ownerships(true);
+    archive.set_overwrite(true);
+
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_type = entry.header().entry_type();
+        if matches!(
+            entry_type,
+            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo
+        ) {
+            continue;
+        }
+        let rel = entry.path()?.into_owned();
+        let clean = sanitize_tar_path(&rel);
+        if clean.as_os_str().is_empty() {
+            continue;
+        }
+        if let Some(fname) = clean.file_name().and_then(|n| n.to_str()) {
+            let parent = clean
+                .parent()
+                .map(|p| rootfs.join(p))
+                .unwrap_or_else(|| rootfs.to_path_buf());
+            if fname == ".wh..wh..opq" {
+                if let Ok(children) = fs::read_dir(&parent) {
+                    for child in children.flatten() {
+                        let p = child.path();
+                        if p.is_dir() && !p.is_symlink() {
+                            let _ = fs::remove_dir_all(&p);
+                        } else {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(target_name) = fname.strip_prefix(".wh.") {
+                let victim = parent.join(target_name);
+                if victim.is_dir() && !victim.is_symlink() {
+                    let _ = fs::remove_dir_all(&victim);
+                } else {
+                    let _ = fs::remove_file(&victim);
+                }
+                continue;
+            }
+        }
+
+        let dest = rootfs.join(&clean);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Remove conflicting symlink/file before unpacking an updated file or dir.
+        if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if entry_type == tar::EntryType::Directory {
+                if !meta.is_dir() || meta.file_type().is_symlink() {
+                    let _ = fs::remove_file(&dest);
+                }
+            } else if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&dest);
+            } else {
+                let _ = fs::remove_file(&dest);
+            }
+        }
+        if let Err(err) = entry.unpack_in(rootfs) {
+            warn!(path = %clean.display(), error = %err, "retrying tar entry unpack");
+            let _ = fs::remove_file(&dest);
+            entry.unpack_in(rootfs)?;
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_tar_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if let Component::Normal(part) = comp {
+            out.push(part);
+        }
+    }
+    out
+}
+
+fn resolve_user_ids(rootfs: &Path, user_spec: &str) -> (u32, u32) {
+    let trimmed = user_spec.trim();
+    if trimmed.is_empty() {
+        return (0, 0);
+    }
+    let (u_part, g_part) = match trimmed.split_once(':') {
+        Some((u, g)) => (u.trim(), Some(g.trim())),
+        None => (trimmed, None),
+    };
+    let (uid, default_gid) = if let Ok(n) = u_part.parse::<u32>() {
+        (n, n)
+    } else {
+        lookup_passwd(rootfs, u_part).unwrap_or((0, 0))
+    };
+    let gid = match g_part {
+        Some(g) if !g.is_empty() => g
+            .parse::<u32>()
+            .ok()
+            .or_else(|| lookup_group(rootfs, g))
+            .unwrap_or(default_gid),
+        _ => default_gid,
+    };
+    (uid, gid)
+}
+
+fn lookup_passwd(rootfs: &Path, user: &str) -> Option<(u32, u32)> {
+    let raw = fs::read_to_string(rootfs.join("etc/passwd")).ok()?;
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split(':').collect();
+        if cols.len() >= 4 && cols[0] == user {
+            return Some((cols[2].parse().ok()?, cols[3].parse().ok()?));
+        }
+    }
+    None
+}
+
+fn lookup_group(rootfs: &Path, group: &str) -> Option<u32> {
+    let raw = fs::read_to_string(rootfs.join("etc/group")).ok()?;
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split(':').collect();
+        if cols.len() >= 3 && cols[0] == group {
+            return cols[2].parse().ok();
+        }
+    }
+    None
+}
+
+fn write_resolv_conf(dest: &Path) -> anyhow::Result<()> {
+    // On AL2023/systemd-resolved, `/etc/resolv.conf` points to 127.0.0.53 which is
+    // unreachable inside a container netns. Prefer upstream systemd resolv.conf,
+    // falling back to AWS VPC DNS (169.254.169.253) + Cloudflare 1.1.1.1.
+    let candidates = ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"];
+    for src in candidates {
+        if let Ok(raw) = fs::read_to_string(src) {
+            let usable: Vec<&str> = raw
+                .lines()
+                .filter(|l| {
+                    let t = l.trim();
+                    !t.is_empty() && !t.contains("127.0.0.53") && !t.contains("127.0.0.1")
+                })
+                .collect();
+            if usable
+                .iter()
+                .any(|l| l.trim_start().starts_with("nameserver "))
+            {
+                let mut body = usable.join("\n");
+                body.push('\n');
+                fs::write(dest, body)?;
+                return Ok(());
+            }
+        }
+    }
+    fs::write(dest, "nameserver 169.254.169.253\nnameserver 1.1.1.1\n")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ecr_digest_and_docker_hub_image_refs() {
+        let ecr = parse_image_ref(
+            "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/captures:api-abc@sha256:8cfee",
+        )
+        .unwrap();
+        assert_eq!(ecr.registry, "395451633568.dkr.ecr.us-east-1.amazonaws.com");
+        assert_eq!(ecr.repository, "production/captures");
+        assert_eq!(ecr.reference, "sha256:8cfee");
+
+        let hub = parse_image_ref("alpine:3.20").unwrap();
+        assert_eq!(hub.registry, "registry-1.docker.io");
+        assert_eq!(hub.repository, "library/alpine");
+        assert_eq!(hub.reference, "3.20");
+    }
+
+    #[test]
+    fn resolves_numeric_and_named_users_from_rootfs() {
+        let tmp = std::env::temp_dir().join(format!("oci-user-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("etc")).unwrap();
+        fs::write(
+            tmp.join("etc/passwd"),
+            "node:x:1000:1000::/home/node:/bin/sh\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("etc/group"), "app:x:10001:\n").unwrap();
+
+        assert_eq!(resolve_user_ids(&tmp, "10001:10001"), (10001, 10001));
+        assert_eq!(resolve_user_ids(&tmp, "node"), (1000, 1000));
+        assert_eq!(resolve_user_ids(&tmp, "node:app"), (1000, 10001));
+        assert_eq!(resolve_user_ids(&tmp, ""), (0, 0));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn applies_oci_whiteout_deletions() {
+        let tmp = std::env::temp_dir().join(format!("oci-wh-test-{}", uuid::Uuid::new_v4()));
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(rootfs.join("app")).unwrap();
+        fs::write(rootfs.join("app/old.txt"), b"old").unwrap();
+        fs::write(rootfs.join("app/keep.txt"), b"keep").unwrap();
+
+        let tar_path = tmp.join("layer.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, "app/.wh.old.txt", &[][..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        apply_oci_layer(&tar_path, &rootfs).unwrap();
+        assert!(!rootfs.join("app/old.txt").exists());
+        assert!(rootfs.join("app/keep.txt").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

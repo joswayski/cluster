@@ -8,7 +8,7 @@ use cluster_agent::{DaemonOptions, run_daemon};
 use cluster_core::{
     ClusterManifest, DeployStrategy, DeploymentStatus, InstanceStatus, NodeStatus, Slot, Store,
 };
-use cluster_runtime::{BollardRuntime, ContainerRuntime, MemoryRuntime};
+use cluster_runtime::{BollardRuntime, ContainerRuntime, MemoryRuntime, OciRuntime};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::path::PathBuf;
@@ -68,6 +68,12 @@ struct JoinArgs {
     iam_broker_port: i32,
     #[arg(long)]
     socket: Option<String>,
+    /// Container runtime backend: `auto` (prefers daemonless OCI/runc), `oci`, or `docker`
+    #[arg(long, env = "CLUSTER_RUNTIME", default_value = "auto")]
+    runtime: String,
+    /// Storage root for daemonless OCI images, layers, and container bundles
+    #[arg(long, default_value = "/var/lib/cluster/oci")]
+    oci_root: String,
     #[arg(long, default_value = "/var/lib/cluster/snapshot.json")]
     cache_path: String,
     #[arg(long, default_value = "/var/tmp/cluster-scratch")]
@@ -260,6 +266,8 @@ async fn main() -> anyhow::Result<()> {
                 admin_port,
                 iam_broker_port,
                 socket,
+                runtime: runtime_mode,
+                oci_root,
                 cache_path,
                 scratch_root,
                 axiom_token,
@@ -279,7 +287,11 @@ async fn main() -> anyhow::Result<()> {
             }
             let db_url = require_db_url(cli.database_url)?;
             let store = Store::connect_with_schema(&db_url, Some(&cli.schema)).await?;
-            store.migrate().await?;
+            // Skip `sqlx::migrate!` when schema is already initialized so agents work
+            // cleanly through PgBouncer transaction pooling (port 6432, no advisory locks).
+            if store.get_revision().await.is_err() {
+                store.migrate().await?;
+            }
 
             let (runtime, secrets, iam): (
                 Arc<dyn ContainerRuntime>,
@@ -292,12 +304,34 @@ async fn main() -> anyhow::Result<()> {
                     LocalIamBroker::new(None),
                 )
             } else {
-                let rt = match socket {
-                    Some(p) => BollardRuntime::connect_socket(&p)?,
-                    None => BollardRuntime::connect_default()?,
+                let rt: Arc<dyn ContainerRuntime> = match runtime_mode.as_str() {
+                    "oci" => {
+                        let bin = OciRuntime::find_oci_binary().ok_or_else(|| {
+                            anyhow!(
+                                "--runtime oci requested but neither `crun` nor `runc` was found"
+                            )
+                        })?;
+                        Arc::new(OciRuntime::new(&oci_root, bin)?)
+                    }
+                    "docker" | "podman" => {
+                        let b = match socket {
+                            Some(p) => BollardRuntime::connect_socket(&p)?,
+                            None => BollardRuntime::connect_default()?,
+                        };
+                        Arc::new(b)
+                    }
+                    _ => {
+                        if let Some(p) = socket {
+                            Arc::new(BollardRuntime::connect_socket(&p)?)
+                        } else if let Some(bin) = OciRuntime::find_oci_binary() {
+                            Arc::new(OciRuntime::new(&oci_root, bin)?)
+                        } else {
+                            Arc::new(BollardRuntime::connect_default()?)
+                        }
+                    }
                 };
                 (
-                    Arc::new(rt),
+                    rt,
                     Arc::new(AwsSecretsProvider::from_env().await),
                     LocalIamBroker::from_env().await,
                 )
