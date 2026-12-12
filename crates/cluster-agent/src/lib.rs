@@ -170,10 +170,36 @@ pub async fn run_daemon(
         });
     }
 
-    // 8. Main reconciliation loop (1s cadence, resilient to transient Postgres outages).
+    // 8. Main reconciliation loop (1s cadence, resilient to transient Postgres outages),
+    // with clean SIGINT/SIGTERM handling so `systemctl stop` releases Postgres connections and exits 0.
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     loop {
-        interval.tick().await;
+        #[cfg(unix)]
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = tokio::signal::ctrl_c() => {
+                info!("received SIGINT, closing Postgres pool and exiting");
+                store.pool().close().await;
+                return Ok(());
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM, closing Postgres pool and exiting");
+                store.pool().close().await;
+                return Ok(());
+            }
+        }
+        #[cfg(not(unix))]
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = tokio::signal::ctrl_c() => {
+                info!("received SIGINT, closing Postgres pool and exiting");
+                store.pool().close().await;
+                return Ok(());
+            }
+        }
         if let Err(err) = agent.reconcile_once().await {
             warn!(error = %err, "reconcile tick failed; Pingora continues serving from cached snapshot");
         }

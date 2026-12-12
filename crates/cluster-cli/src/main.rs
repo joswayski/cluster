@@ -330,7 +330,9 @@ async fn main() -> anyhow::Result<()> {
             if matches!(other, Commands::Init) && Store::ensure_database_exists(&db_url).await? {
                 println!("Created Postgres database automatically.");
             }
-            let store = Store::connect_with_schema(&db_url, Some(&cli.schema)).await?;
+            // One-shot CLI commands only need a single Postgres connection so they
+            // never compete with agents or apps on small connection limits.
+            let store = Store::connect_with_options(&db_url, Some(&cli.schema), 1).await?;
             dispatch_db_command(other, &store, cli.admin_token.as_deref()).await?;
         }
     }

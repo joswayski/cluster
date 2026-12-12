@@ -20,14 +20,29 @@ impl Store {
         Self::connect_with_schema(database_url, None).await
     }
 
+    /// Parses a Postgres URL, stripping `sslrootcert=system` (which `libpq` accepts
+    /// from PlanetScale URLs but `sqlx` treats as a literal file path) and disabling
+    /// prepared statement caching automatically when connecting through PgBouncer (`6432`).
+    fn parse_pg_options(database_url: &str) -> anyhow::Result<sqlx::postgres::PgConnectOptions> {
+        use std::str::FromStr;
+        let sanitized = database_url
+            .replace("?sslrootcert=system&", "?")
+            .replace("&sslrootcert=system", "")
+            .replace("?sslrootcert=system", "");
+        let mut opts = sqlx::postgres::PgConnectOptions::from_str(&sanitized)
+            .context("parsing DATABASE_URL")?;
+        if opts.get_port() == 6432 {
+            opts = opts.statement_cache_capacity(0);
+        }
+        Ok(opts)
+    }
+
     /// Ensures the target database referenced by `database_url` exists.
     /// If Postgres rejects the initial connection with `3D000` (database does
     /// not exist), connects to the `postgres` maintenance database using the
     /// same credentials and runs `CREATE DATABASE "<db>"`.
     pub async fn ensure_database_exists(database_url: &str) -> anyhow::Result<bool> {
-        use std::str::FromStr;
-        let opts = sqlx::postgres::PgConnectOptions::from_str(database_url)
-            .context("parsing DATABASE_URL")?;
+        let opts = Self::parse_pg_options(database_url)?;
         let Some(target_db) = opts.get_database().map(str::to_string) else {
             return Ok(false);
         };
@@ -101,6 +116,20 @@ impl Store {
         database_url: &str,
         schema: Option<&str>,
     ) -> anyhow::Result<Self> {
+        let default_max = std::env::var("CLUSTER_DB_MAX_CONNS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(2);
+        Self::connect_with_options(database_url, schema, default_max).await
+    }
+
+    pub async fn connect_with_options(
+        database_url: &str,
+        schema: Option<&str>,
+        max_connections: u32,
+    ) -> anyhow::Result<Self> {
+        let connect_opts = Self::parse_pg_options(database_url)?;
         let schema_name = match schema
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "public")
@@ -120,7 +149,7 @@ impl Store {
             let bootstrap = PgPoolOptions::new()
                 .max_connections(1)
                 .acquire_timeout(std::time::Duration::from_secs(10))
-                .connect(database_url)
+                .connect_with(connect_opts.clone())
                 .await
                 .context("connecting to cluster Postgres database")?;
             bootstrap
@@ -132,7 +161,9 @@ impl Store {
 
         let schema_for_hook = schema_name.clone();
         let mut opts = PgPoolOptions::new()
-            .max_connections(8)
+            .min_connections(0)
+            .max_connections(max_connections.max(1))
+            .idle_timeout(std::time::Duration::from_secs(30))
             .acquire_timeout(std::time::Duration::from_secs(10));
 
         if let Some(s) = schema_for_hook {
@@ -146,7 +177,7 @@ impl Store {
         }
 
         let pool = opts
-            .connect(database_url)
+            .connect_with(connect_opts)
             .await
             .context("connecting to cluster Postgres database")?;
         Ok(Self { pool })
