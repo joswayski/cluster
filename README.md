@@ -1,6 +1,16 @@
 # cluster
 
-A lean, single-binary Rust container orchestrator and Pingora 0.9.0 L7 edge proxy backed by Postgres (such as PlanetScale Postgres) instead of etcd and Kubernetes.
+A lean, single-binary Rust container orchestrator and Pingora 0.9.1 L7 edge proxy backed by Postgres (such as PlanetScale Postgres) instead of etcd and Kubernetes.
+
+## Architecture
+
+![cluster architecture: GitHub Actions builds ARM64 images into Amazon ECR and deploys via cluster.toml; 1 to N identical Rust cluster nodes running Pingora and socket-activated Podman reconcile state from PlanetScale Postgres every second without etcd or Raft quorum. Visitors arrive through Cloudflare Tunnel into Pingora, you manage logs and exec over Tailscale, and nodes pull images from ECR, sync AWS Secrets Manager directly, and issue per-app AWS STS credentials.](docs/architecture.svg)
+
+Regenerate the diagram after editing `scripts/generate-architecture-diagram.mjs`:
+
+```bash
+node scripts/generate-architecture-diagram.mjs
+```
 
 ## Why
 
