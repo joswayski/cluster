@@ -597,7 +597,9 @@ impl Agent {
                     return Ok(());
                 }
 
-                let mut env = svc.env.clone();
+                // Resolve secrets first, then apply explicit `svc.env` overrides so
+                // manifest flags (e.g. AUTH_ENABLED=false) always win over wildcard secrets.
+                let mut env = std::collections::BTreeMap::new();
                 if !svc.secret_refs.is_empty() {
                     match self.secrets.resolve(&svc.secret_refs).await {
                         Ok(resolved) => {
@@ -619,6 +621,9 @@ impl Agent {
                             return Ok(());
                         }
                     }
+                }
+                for (k, v) in &svc.env {
+                    env.insert(k.clone(), v.clone());
                 }
 
                 // Inject ECS-style per-container AWS STS credential URL if service has an IAM role.
@@ -645,6 +650,12 @@ impl Agent {
                     .scratch_mb
                     .map(|_| format!("{}/{}", self.config.scratch_root, inst.id));
 
+                let extra_hosts: Vec<String> = svc
+                    .depends_on
+                    .iter()
+                    .map(|dep| format!("{dep}:{}", self.config.vpc_ip))
+                    .collect();
+
                 let spec = ContainerSpec {
                     instance_id: inst.id.clone(),
                     service_name: svc.name.clone(),
@@ -656,6 +667,7 @@ impl Agent {
                     memory_mb: svc.memory_mb,
                     cpu_weight: svc.cpu_weight,
                     scratch_dir,
+                    extra_hosts,
                 };
 
                 match self.runtime.start_container(&spec).await {

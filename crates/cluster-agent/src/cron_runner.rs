@@ -180,6 +180,7 @@ async fn execute_claimed_run(
             memory_mb: job.memory_mb,
             cpu_weight: 100,
             scratch_dir: None,
+            extra_hosts: Vec::new(),
         };
         runtime.start_container(&spec).await
     })

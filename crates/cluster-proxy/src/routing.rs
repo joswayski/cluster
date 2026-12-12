@@ -117,6 +117,30 @@ impl RoutingTable {
                 });
         }
 
+        // Auto-register internal service-name routes (e.g. `Host: captures-api:8080`)
+        // so `depends_on` services resolve via `/etc/hosts` -> local Pingora with zero CoreDNS.
+        for svc in &snapshot.services {
+            if svc.container_port.is_none() {
+                continue;
+            }
+            let host = normalize_host(&svc.name);
+            let (blue_weight, green_weight) = match svc.active_slot {
+                Slot::Blue => (100, 0),
+                Slot::Green => (0, 100),
+            };
+            routes_by_host.entry(host.clone()).or_insert_with(|| {
+                vec![CompiledRoute {
+                    host,
+                    path: "/".to_string(),
+                    match_type: MatchType::Prefix,
+                    service_name: svc.name.clone(),
+                    blue_weight,
+                    green_weight,
+                    preserve_host: true,
+                }]
+            });
+        }
+
         // Sort each host's routes so Exact matches come first, then longest Prefix.
         for routes in routes_by_host.values_mut() {
             routes.sort_by(|a, b| {
@@ -383,7 +407,31 @@ mod tests {
                     last_heartbeat_at: now,
                 },
             ],
-            services: vec![],
+            services: vec![cluster_core::Service {
+                name: "caper-api".into(),
+                image: "caper:api".into(),
+                replicas: 2,
+                strategy: cluster_core::DeployStrategy::Rolling,
+                active_slot: Slot::Blue,
+                container_port: Some(3001),
+                health_path: Some("/healthz".into()),
+                drain_seconds: 15,
+                deploy_timeout_seconds: 120,
+                spread_across_nodes: true,
+                cpu_weight: 100,
+                memory_mb: 512,
+                scratch_mb: None,
+                iam_role_arn: None,
+                depends_on: vec![],
+                command: vec![],
+                env: std::collections::BTreeMap::new(),
+                secret_refs: vec![],
+                secrets_digest: String::new(),
+                config_hash: "cfg".into(),
+                desired_generation: 1,
+                previous_image: None,
+                updated_at: now,
+            }],
             instances: vec![
                 Instance {
                     id: "gw-1".into(),
@@ -550,5 +598,12 @@ mod tests {
             .unwrap();
         assert_eq!(web.service_name, "caper-web");
         assert_eq!(web.endpoint.instance_id, "web-1");
+
+        // Auto-registered internal service-name route resolves without explicit route or CoreDNS
+        let internal = table
+            .select_backend("caper-api:8080", "/healthz", None, &ej, &empty)
+            .unwrap();
+        assert_eq!(internal.service_name, "caper-api");
+        assert_eq!(internal.endpoint.instance_id, "api-local");
     }
 }

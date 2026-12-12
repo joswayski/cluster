@@ -378,4 +378,15 @@ image = "img:backup"
 "#;
         assert!(ClusterManifest::parse_toml(ok).is_ok());
     }
+
+    #[test]
+    fn shadow_test_manifest_parses_and_orders_captures_api_first() {
+        let raw = include_str!("../../../shadow-test.toml");
+        let parsed = ClusterManifest::parse_toml(raw).expect("shadow-test.toml should parse");
+        let order = parsed.service_deploy_order().unwrap();
+        let api_pos = order.iter().position(|s| s == "captures-api").unwrap();
+        let web_pos = order.iter().position(|s| s == "captures-web").unwrap();
+        assert!(api_pos < web_pos);
+        assert!(order.iter().any(|s| s == "creditcardhoroscope"));
+    }
 }

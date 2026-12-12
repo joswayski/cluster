@@ -1,0 +1,92 @@
+# Shadow-test manifest for validating `cluster` alongside production k3s.
+# Runs `creditcardhoroscope`, `captures-api`, and `captures-web` with 2 replicas
+# spread across the 2 shadow nodes (us-east-1a + us-east-1b), zero production
+# DNS cutover required.
+#
+# Apply with:
+#   cluster apply shadow-test.toml --wait
+#
+# Verify through local Pingora on either shadow node:
+#   curl -fsS -H 'Host: creditcardhoroscope.com' http://127.0.0.1:8080/api/v1/ready
+#   curl -fsS -H 'Host: captur.es' http://127.0.0.1:8080/api/health
+#   curl -fsS -H 'Host: captur.es' http://127.0.0.1:8080/health
+
+[services.creditcardhoroscope]
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/creditcardhoroscope:877379deea196f69bd45cb04eeb9cd93d01c153e@sha256:4fe1aebcbc876368f2331ace616e98018bb235e709ce90a0a7eaec5330873f80"
+replicas = 2
+strategy = "rolling"
+port = 3000
+health_path = "/api/v1/ready"
+drain_seconds = 10
+deploy_timeout_seconds = 120
+spread_across_nodes = true
+memory_mb = 512
+cpu_weight = 100
+
+[services.creditcardhoroscope.env]
+HOST = "0.0.0.0"
+NODE_ENV = "production"
+PORT = "3000"
+
+[[services.creditcardhoroscope.secrets]]
+env = "*"
+secret_id = "production/apps/creditcardhoroscope"
+
+[[services.creditcardhoroscope.routes]]
+host = "creditcardhoroscope.com"
+path = "/"
+match_type = "prefix"
+
+[services.captures-api]
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/captures:api-3b6a94e3c58e3605ee10941b74b6c1bf6e5e83e1@sha256:8cfee4556ac930a57e46b50c11f12596e133b1edaebd8d15365c58cf9a43f34b"
+replicas = 2
+strategy = "rolling"
+port = 3001
+health_path = "/health"
+drain_seconds = 15
+deploy_timeout_seconds = 180
+spread_across_nodes = true
+memory_mb = 256
+cpu_weight = 100
+
+[services.captures-api.env]
+CAPTURES_API_BIND = "0.0.0.0:3001"
+AWS_REGION = "us-east-1"
+AWS_DEFAULT_REGION = "us-east-1"
+AUTH_ENABLED = "false"
+SHARING_ENABLED = "false"
+AUTH_TRUST_CF_CONNECTING_IP = "false"
+
+[[services.captures-api.secrets]]
+env = "*"
+secret_id = "production/apps/captures"
+
+[[services.captures-api.routes]]
+host = "captur.es"
+path = "/api"
+match_type = "prefix"
+
+[services.captures-web]
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/captures:3b6a94e3c58e3605ee10941b74b6c1bf6e5e83e1@sha256:94da96b70edf4505ad81e57fce1a8c98f0a1a0e29751df8fc3f1edbfecd2e8ef"
+replicas = 2
+strategy = "blue-green"
+port = 3000
+health_path = "/health"
+drain_seconds = 10
+deploy_timeout_seconds = 120
+spread_across_nodes = true
+memory_mb = 512
+cpu_weight = 100
+depends_on = ["captures-api"]
+
+[services.captures-web.env]
+HOST = "0.0.0.0"
+NODE_ENV = "production"
+PORT = "3000"
+# Resolves `captures-api` via `/etc/hosts` -> local Pingora -> healthy captures-api backend (zero CoreDNS).
+CAPTURES_API_ORIGIN = "http://captures-api:8080"
+
+[[services.captures-web.routes]]
+host = "captur.es"
+path = "/"
+match_type = "prefix"

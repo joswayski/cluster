@@ -134,6 +134,7 @@ impl ContainerRuntime for BollardRuntime {
             cpu_shares: Some(cpu_shares),
             port_bindings: (!port_bindings.is_empty()).then_some(port_bindings),
             binds: (!binds.is_empty()).then_some(binds),
+            extra_hosts: (!spec.extra_hosts.is_empty()).then_some(spec.extra_hosts.clone()),
             log_config: Some(bollard::models::HostConfigLogConfig {
                 typ: Some("json-file".to_string()),
                 config: Some(log_opts),

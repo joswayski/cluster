@@ -22,6 +22,8 @@ pub struct ContainerSpec {
     pub cpu_weight: i32,
     /// Optional local scratch directory mounted at `/var/tmp/scratch`.
     pub scratch_dir: Option<String>,
+    /// Extra `/etc/hosts` entries (`"service:ip"`) for CoreDNS-free internal service calls via Pingora.
+    pub extra_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
