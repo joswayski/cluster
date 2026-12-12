@@ -7,7 +7,7 @@ use crate::model::{
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
+use sqlx::{Executor, PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
@@ -17,9 +17,58 @@ pub struct Store {
 
 impl Store {
     pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new()
+        Self::connect_with_schema(database_url, None).await
+    }
+
+    /// Connects to Postgres and optionally isolates all `cluster` tables and
+    /// `_sqlx_migrations` inside a dedicated schema (e.g. `cluster`) so an
+    /// existing PlanetScale Postgres database can be shared safely.
+    pub async fn connect_with_schema(
+        database_url: &str,
+        schema: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let schema_name = match schema.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => {
+                if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return Err(anyhow!(
+                        "invalid Postgres schema name '{name}': use only ASCII letters, digits, and underscores"
+                    ));
+                }
+                Some(name.to_string())
+            }
+            None => None,
+        };
+
+        if let Some(ref s) = schema_name {
+            let bootstrap = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(std::time::Duration::from_secs(10))
+                .connect(database_url)
+                .await
+                .context("connecting to cluster Postgres database")?;
+            bootstrap
+                .execute(format!("CREATE SCHEMA IF NOT EXISTS \"{s}\"").as_str())
+                .await
+                .with_context(|| format!("creating schema '{s}'"))?;
+            bootstrap.close().await;
+        }
+
+        let schema_for_hook = schema_name.clone();
+        let mut opts = PgPoolOptions::new()
             .max_connections(8)
-            .acquire_timeout(std::time::Duration::from_secs(10))
+            .acquire_timeout(std::time::Duration::from_secs(10));
+
+        if let Some(s) = schema_for_hook {
+            opts = opts.after_connect(move |conn, _meta| {
+                let stmt = format!("SET search_path TO \"{s}\"");
+                Box::pin(async move {
+                    conn.execute(stmt.as_str()).await?;
+                    Ok(())
+                })
+            });
+        }
+
+        let pool = opts
             .connect(database_url)
             .await
             .context("connecting to cluster Postgres database")?;

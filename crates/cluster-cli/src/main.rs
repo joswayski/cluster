@@ -29,6 +29,15 @@ struct Cli {
     #[arg(long, env = "DATABASE_URL", global = true)]
     database_url: Option<String>,
 
+    /// Dedicated Postgres schema for cluster state tables (safe for sharing an existing DB)
+    #[arg(
+        long,
+        env = "CLUSTER_DB_SCHEMA",
+        default_value = "cluster",
+        global = true
+    )]
+    schema: String,
+
     /// Optional bearer token for node admin API calls (logs, exec, secrets sync)
     #[arg(long, env = "CLUSTER_ADMIN_TOKEN", global = true)]
     admin_token: Option<String>,
@@ -268,7 +277,7 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             let db_url = require_db_url(cli.database_url)?;
-            let store = Store::connect(&db_url).await?;
+            let store = Store::connect_with_schema(&db_url, Some(&cli.schema)).await?;
             store.migrate().await?;
 
             let (runtime, secrets, iam): (
@@ -317,7 +326,7 @@ async fn main() -> anyhow::Result<()> {
         }
         other => {
             let db_url = require_db_url(cli.database_url)?;
-            let store = Store::connect(&db_url).await?;
+            let store = Store::connect_with_schema(&db_url, Some(&cli.schema)).await?;
             dispatch_db_command(other, &store, cli.admin_token.as_deref()).await?;
         }
     }

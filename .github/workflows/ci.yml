@@ -1,0 +1,80 @@
+name: CI and ARM64 release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, clippy, diagram, and Postgres 17 tests
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: cluster_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies (cmake for Pingora zlib-ng)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify architecture diagram is up to date
+        run: node scripts/generate-architecture-diagram.mjs --check
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace unit and Postgres 17 + Pingora E2E tests
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/cluster_test
+        run: cargo test --workspace -- --nocapture
+
+  build-arm64:
+    name: Build Linux ARM64 binary (for EC2 t4g)
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: |
+          cargo build --release --bin cluster
+          cp target/release/cluster cluster-linux-arm64
+          strip cluster-linux-arm64
+          sha256sum cluster-linux-arm64 > cluster-linux-arm64.sha256
+          ls -lh cluster-linux-arm64
+      - name: Publish rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest cluster-linux-arm64 cluster-linux-arm64.sha256 --clobber
+          else
+            gh release create latest cluster-linux-arm64 cluster-linux-arm64.sha256 \
+              --title "Latest ARM64 build" \
+              --notes "Rolling Linux ARM64 release binary for EC2 t4g nodes, built from main (${GITHUB_SHA})."
+          fi
