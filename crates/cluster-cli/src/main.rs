@@ -134,10 +134,18 @@ enum Commands {
     },
 
     /// Roll back a service to its previous healthy image
-    Rollback { service: String },
+    Rollback {
+        service: String,
+        #[arg(long)]
+        wait: bool,
+    },
 
     /// Trigger a zero-downtime rolling restart of a service
-    Restart { service: String },
+    Restart {
+        service: String,
+        #[arg(long)]
+        wait: bool,
+    },
 
     /// Scale a service to a specific replica count
     Scale { service: String, replicas: i32 },
@@ -236,8 +244,24 @@ fn parse_strategy(s: &str) -> Result<DeployStrategy, String> {
     DeployStrategy::parse(s).ok_or_else(|| "expected 'rolling' or 'blue-green'".to_string())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Strip `PGSSLROOTCERT=system` before spawning Tokio threads: libpq/psql accepts
+    // "system", whereas sqlx reads PGSSLROOTCERT from the environment and tries to open
+    // a literal file named "system".
+    if std::env::var("PGSSLROOTCERT").is_ok_and(|v| v.eq_ignore_ascii_case("system")) {
+        // SAFETY: Called at process startup before spawning any background threads.
+        unsafe {
+            std::env::remove_var("PGSSLROOTCERT");
+        }
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -587,7 +611,7 @@ async fn dispatch_db_command(
                 }
             }
         }
-        Commands::Rollback { service } => {
+        Commands::Rollback { service, wait } => {
             let prev = store
                 .rollback_service(&service, Some("manual_rollback"), None)
                 .await?;
@@ -602,8 +626,16 @@ async fn dispatch_db_command(
                 )
                 .await?;
             println!("Rolled back '{service}' to {prev}.");
+            if wait {
+                let svc = store
+                    .get_service(&service)
+                    .await?
+                    .ok_or_else(|| anyhow!("service '{service}' not found"))?;
+                wait_for_service_generation(store, &service, svc.desired_generation, svc.replicas)
+                    .await?;
+            }
         }
-        Commands::Restart { service } => {
+        Commands::Restart { service, wait } => {
             let next_gen = store.restart_service(&service).await?;
             store
                 .record_event(
@@ -618,6 +650,13 @@ async fn dispatch_db_command(
             println!(
                 "Triggered zero-downtime rolling restart for '{service}' (generation {next_gen})."
             );
+            if wait {
+                let svc = store
+                    .get_service(&service)
+                    .await?
+                    .ok_or_else(|| anyhow!("service '{service}' not found"))?;
+                wait_for_service_generation(store, &service, next_gen, svc.replicas).await?;
+            }
         }
         Commands::Scale { service, replicas } => {
             store.scale_service(&service, replicas).await?;
@@ -1059,6 +1098,38 @@ async fn wait_for_service_rollout(store: &Store, service: &str) -> anyhow::Resul
             return Err(anyhow!("timed out waiting for '{service}' rollout"));
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+async fn wait_for_service_generation(
+    store: &Store,
+    service: &str,
+    target_generation: i64,
+    desired_replicas: i32,
+) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    loop {
+        let live = store.list_instances(Some(service), true).await?;
+        let target_healthy = live
+            .iter()
+            .filter(|i| i.generation == target_generation && i.status == InstanceStatus::Healthy)
+            .count() as i32;
+        let older_live = live
+            .iter()
+            .filter(|i| i.generation < target_generation)
+            .count();
+        if target_healthy >= desired_replicas && older_live == 0 {
+            println!(
+                "  {service}: generation {target_generation} healthy ({target_healthy}/{desired_replicas})"
+            );
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(anyhow!(
+                "timed out waiting for '{service}' generation {target_generation} ({target_healthy}/{desired_replicas} healthy, {older_live} older still draining)"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 

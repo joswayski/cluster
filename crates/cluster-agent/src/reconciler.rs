@@ -549,6 +549,15 @@ impl Agent {
             .map(|s| (s.name.as_str(), s))
             .collect();
 
+        // Track every container_id that is genuinely live on this node (including containers
+        // spawned during this tick) so orphan cleanup never touches a freshly started container.
+        let mut live_cids: HashSet<String> = snapshot
+            .instances
+            .iter()
+            .filter(|i| i.node_id == self.config.node_id && i.status.is_live())
+            .filter_map(|i| i.container_id.clone())
+            .collect();
+
         for inst in snapshot
             .instances
             .iter()
@@ -560,25 +569,46 @@ impl Agent {
 
             match inst.status {
                 InstanceStatus::Starting => {
-                    self.reconcile_starting_instance(svc, inst).await?;
+                    if let Some(cid) = self.reconcile_starting_instance(svc, inst).await? {
+                        live_cids.insert(cid);
+                    } else if let Some(cid) = &inst.container_id {
+                        live_cids.remove(cid);
+                    }
                 }
                 InstanceStatus::Healthy => {
-                    self.reconcile_healthy_instance(inst).await?;
+                    if !self.reconcile_healthy_instance(inst).await?
+                        && let Some(cid) = &inst.container_id
+                    {
+                        live_cids.remove(cid);
+                    }
                 }
                 InstanceStatus::Draining => {
-                    self.reconcile_draining_instance(svc, inst).await?;
+                    if self.reconcile_draining_instance(svc, inst).await?
+                        && let Some(cid) = &inst.container_id
+                    {
+                        live_cids.remove(cid);
+                    }
                 }
                 InstanceStatus::Stopped | InstanceStatus::Failed => {}
             }
         }
+
+        // Sweep any stopped/orphaned local containers (e.g. left over from a crash or agent restart).
+        if let Ok(pruned) = self.runtime.cleanup_orphans(&live_cids).await
+            && pruned > 0
+        {
+            info!(pruned, "cleaned up orphaned/stopped local containers");
+        }
         Ok(())
     }
 
+    /// Reconciles a `Starting` instance. Returns `Some(container_id)` if the container
+    /// remains live on this node, or `None` if it failed and was cleaned up.
     async fn reconcile_starting_instance(
         &self,
         svc: &Service,
         inst: &Instance,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<String>> {
         // Step A: Start container if not created yet.
         let (container_id, host_port) = match &inst.container_id {
             Some(cid) => (cid.clone(), inst.host_port),
@@ -594,7 +624,7 @@ impl Agent {
                             Some(&err.to_string()),
                         )
                         .await?;
-                    return Ok(());
+                    return Ok(None);
                 }
 
                 // Resolve secrets first, then apply explicit `svc.env` overrides so
@@ -618,7 +648,7 @@ impl Agent {
                                     Some(&err.to_string()),
                                 )
                                 .await?;
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                 }
@@ -692,7 +722,7 @@ impl Agent {
                                 Some(&err.to_string()),
                             )
                             .await?;
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
             }
@@ -707,6 +737,10 @@ impl Agent {
                 "exit_code"
             };
             let tail = self.runtime.tail_logs(&container_id, 50).await.ok();
+            let _ = self.runtime.stop_and_remove(&container_id, 1).await;
+            self.revoke_iam_token(&inst.id);
+            let scratch = format!("{}/{}", self.config.scratch_root, inst.id);
+            let _ = std::fs::remove_dir_all(&scratch);
             self.store
                 .finish_instance(
                     &inst.id,
@@ -734,7 +768,7 @@ impl Agent {
                     json!({ "exit_code": inspected.exit_code, "oom_killed": inspected.oom_killed }),
                 )
                 .await;
-            return Ok(());
+            return Ok(None);
         }
 
         // Step C: Run HTTP readiness probe if configured.
@@ -760,16 +794,17 @@ impl Agent {
                 .await?;
             info!(service = %svc.name, instance = %inst.id, port = ?host_port, "instance marked healthy");
         }
-        Ok(())
+        Ok(Some(container_id))
     }
 
-    async fn reconcile_healthy_instance(&self, inst: &Instance) -> anyhow::Result<()> {
+    /// Returns `true` if the container is still running, or `false` if it crashed and was removed.
+    async fn reconcile_healthy_instance(&self, inst: &Instance) -> anyhow::Result<bool> {
         let Some(cid) = &inst.container_id else {
-            return Ok(());
+            return Ok(true);
         };
         let inspected = match self.runtime.inspect_container(cid).await {
             Ok(v) => v,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(true),
         };
         if !inspected.running {
             let reason = if inspected.oom_killed {
@@ -778,7 +813,10 @@ impl Agent {
                 "exit_code"
             };
             let tail = self.runtime.tail_logs(cid, 50).await.ok();
+            let _ = self.runtime.stop_and_remove(cid, 1).await;
             self.revoke_iam_token(&inst.id);
+            let scratch = format!("{}/{}", self.config.scratch_root, inst.id);
+            let _ = std::fs::remove_dir_all(&scratch);
             self.store
                 .finish_instance(
                     &inst.id,
@@ -806,19 +844,20 @@ impl Agent {
                     json!({ "exit_code": inspected.exit_code, "oom_killed": inspected.oom_killed }),
                 )
                 .await;
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Strictly sequential drain-before-SIGTERM:
     /// Only sends SIGTERM once `drain_started_at` is at least `min_drain_propagation_ms`
     /// (and up to `svc.drain_seconds`) old so every Pingora proxy has already removed
-    /// this instance from active traffic pools.
+    /// this instance from active traffic pools. Returns `true` once stopped and removed.
     async fn reconcile_draining_instance(
         &self,
         svc: &Service,
         inst: &Instance,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let drain_started = inst.drain_started_at.unwrap_or(inst.updated_at);
         let required_wait = Duration::milliseconds(
             self.config
@@ -826,7 +865,7 @@ impl Agent {
                 .max(i64::from(svc.drain_seconds) * 1000),
         );
         if Utc::now() - drain_started < required_wait {
-            return Ok(());
+            return Ok(false);
         }
 
         if let Some(cid) = &inst.container_id {
@@ -849,7 +888,7 @@ impl Agent {
             )
             .await?;
         info!(service = %svc.name, instance = %inst.id, "finished sequential drain and stopped container");
-        Ok(())
+        Ok(true)
     }
 
     fn revoke_iam_token(&self, instance_id: &str) {

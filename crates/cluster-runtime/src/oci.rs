@@ -1245,6 +1245,44 @@ impl ContainerRuntime for OciRuntime {
         }
         Ok(removed)
     }
+
+    async fn cleanup_orphans(&self, live_container_ids: &HashSet<String>) -> anyhow::Result<usize> {
+        let mut candidates: HashSet<String> = HashSet::new();
+        if let Ok(entries) = fs::read_dir(self.root_dir.join("containers")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("cluster-") && !name.starts_with("cluster-cron-") {
+                    candidates.insert(name);
+                }
+            }
+        }
+        if let Ok(out) = Command::new(&self.runc_bin)
+            .arg("--root")
+            .arg(&self.runc_root)
+            .args(["list", "-q"])
+            .output()
+            .await
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let id = line.trim();
+                if id.starts_with("cluster-") && !id.starts_with("cluster-cron-") {
+                    candidates.insert(id.to_string());
+                }
+            }
+        }
+
+        let mut removed = 0usize;
+        for cid in candidates {
+            if live_container_ids.contains(&cid) {
+                continue;
+            }
+            if self.stop_and_remove(&cid, 1).await.is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
 }
 
 async fn run_cmd(program: &str, args: &[&str]) -> anyhow::Result<()> {

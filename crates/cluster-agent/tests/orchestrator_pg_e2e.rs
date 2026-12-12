@@ -151,8 +151,6 @@ command = ["--cleanup"]
     for (name, job) in &manifest.cron {
         store.apply_cron_job(name, job).await.unwrap();
     }
-    // Sync initial secrets digest before initial boot.
-    agent1.sync_secrets_once(None).await.unwrap();
 
     // Reconcile both nodes so 2 caper-api replicas spread across node-1 and node-2.
     for _ in 0..3 {
@@ -163,12 +161,68 @@ command = ["--cleanup"]
     let api_live = store.list_instances(Some("caper-api"), true).await.unwrap();
     assert_eq!(api_live.len(), 2);
     assert!(api_live.iter().all(|i| i.status == InstanceStatus::Healthy));
+    let initial_cids: std::collections::HashSet<_> = api_live
+        .iter()
+        .filter_map(|i| i.container_id.clone())
+        .collect();
     let nodes_used: std::collections::HashSet<_> =
         api_live.iter().map(|i| i.node_id.as_str()).collect();
     assert_eq!(
         nodes_used.len(),
         2,
         "caper-api should spread across both nodes"
+    );
+
+    // Initial baseline secrets sync after first boot records the digest WITHOUT triggering
+    // a redundant second rollout of containers that already booted with the live secrets.
+    let initial_synced = agent1.sync_secrets_once(None).await.unwrap();
+    assert!(
+        initial_synced.is_empty(),
+        "initial baseline sync must not trigger redundant rollout, got {initial_synced:?}"
+    );
+    agent1.reconcile_once().await.unwrap();
+    agent2.reconcile_once().await.unwrap();
+    let after_baseline_cids: std::collections::HashSet<_> = store
+        .list_instances(Some("caper-api"), true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|i| i.container_id)
+        .collect();
+    assert_eq!(
+        initial_cids, after_baseline_cids,
+        "baseline secrets sync must leave existing healthy containers untouched"
+    );
+
+    // Crashing a healthy container immediately removes the dead container from the runtime
+    // (no leaked stopped runc bundles) and schedules a replacement back to 2/2 healthy.
+    let node1_api = store
+        .list_instances(Some("caper-api"), true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.node_id == "node-1")
+        .expect("caper-api instance on node-1");
+    let node1_api_cid = node1_api.container_id.expect("container_id on node-1");
+    rt1.set_container_exited(&node1_api_cid, 137, false, "SIGKILL");
+    for _ in 0..3 {
+        agent1.reconcile_once().await.unwrap();
+        agent2.reconcile_once().await.unwrap();
+    }
+    assert!(
+        rt1.stopped_order().contains(&node1_api.id),
+        "crashed container must be removed from runtime to prevent leaked stopped bundles"
+    );
+    assert_eq!(
+        store
+            .list_instances(Some("caper-api"), true)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.status == InstanceStatus::Healthy)
+            .count(),
+        2,
+        "caper-api must recover to 2/2 healthy after crash"
     );
 
     // Verify Pingora routing table has 2 healthy backends.
@@ -181,6 +235,7 @@ command = ["--cleanup"]
     );
 
     // 2. Rolling deploy v1 -> v2 with STRICT sequential drain-before-SIGTERM!
+    let api_live = store.list_instances(Some("caper-api"), true).await.unwrap();
     let v1_ids: Vec<String> = api_live.iter().map(|i| i.id.clone()).collect();
     store
         .deploy_service_image("caper-api", "ecr/caper:v2", Some(DeployStrategy::Rolling))

@@ -31,6 +31,14 @@ impl Store {
             .replace("?sslrootcert=system", "");
         let mut opts = sqlx::postgres::PgConnectOptions::from_str(&sanitized)
             .context("parsing DATABASE_URL")?;
+        // `sqlx` also reads `PGSSLROOTCERT` from the environment inside `from_str`;
+        // if a caller exported `PGSSLROOTCERT=system` for `psql`, point sqlx at the
+        // host's real CA bundle instead of failing with ENOENT on a literal "system" path.
+        if std::env::var("PGSSLROOTCERT").is_ok_and(|v| v.eq_ignore_ascii_case("system"))
+            && let Some(bundle) = find_system_ca_bundle()
+        {
+            opts = opts.ssl_root_cert(bundle);
+        }
         if opts.get_port() == 6432 {
             opts = opts.statement_cache_capacity(0);
         }
@@ -715,6 +723,35 @@ impl Store {
             svc.cpu_weight,
             svc.scratch_mb,
         );
+        if svc.secrets_digest.is_empty() {
+            // Initial baseline sync after first `cluster apply`: record the digest and
+            // backfill any live instances of the current generation that already booted
+            // with these live secrets so we don't trigger a redundant rollout.
+            sqlx::query(
+                "UPDATE services SET secrets_digest = $2, config_hash = $3, updated_at = now() WHERE name = $1",
+            )
+            .bind(name)
+            .bind(new_secrets_digest)
+            .bind(&new_hash)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE instances SET secrets_digest = $2, config_hash = $3, updated_at = now()
+                 WHERE service_name = $1
+                   AND generation = $4
+                   AND secrets_digest = ''
+                   AND status IN ('starting', 'healthy')",
+            )
+            .bind(name)
+            .bind(new_secrets_digest)
+            .bind(&new_hash)
+            .bind(svc.desired_generation)
+            .execute(&mut *tx)
+            .await?;
+            Self::bump_revision(&mut tx).await?;
+            tx.commit().await?;
+            return Ok(false);
+        }
         let next_gen = svc.desired_generation + 1;
         sqlx::query(
             "UPDATE services SET secrets_digest = $2, config_hash = $3, desired_generation = $4, updated_at = now() WHERE name = $1",
@@ -1470,4 +1507,17 @@ fn row_to_cron_run(r: sqlx::postgres::PgRow) -> anyhow::Result<CronRun> {
         started_at: r.get("started_at"),
         finished_at: r.get("finished_at"),
     })
+}
+
+fn find_system_ca_bundle() -> Option<&'static str> {
+    const CANDIDATES: &[&str] = &[
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/cert.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    ];
+    CANDIDATES
+        .iter()
+        .copied()
+        .find(|p| std::path::Path::new(p).exists())
 }

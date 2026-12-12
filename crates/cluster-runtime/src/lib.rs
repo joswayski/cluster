@@ -70,6 +70,13 @@ pub trait ContainerRuntime: Send + Sync {
     ) -> anyhow::Result<ExecStreams>;
     /// Prunes unused container images while keeping any image in `keep_images`.
     async fn prune_unused_images(&self, keep_images: &HashSet<String>) -> anyhow::Result<usize>;
+    /// Removes stopped or orphaned service containers not in `live_container_ids`.
+    async fn cleanup_orphans(
+        &self,
+        _live_container_ids: &HashSet<String>,
+    ) -> anyhow::Result<usize> {
+        Ok(0)
+    }
 }
 
 pub use bollard_impl::BollardRuntime;
