@@ -1,0 +1,1316 @@
+use crate::manifest::{CronManifest, ServiceManifest};
+use crate::model::{
+    ClusterEvent, ClusterSnapshot, ConcurrencyPolicy, CronJob, CronRun, CronRunStatus,
+    DeployStrategy, Deployment, DeploymentStatus, Instance, InstanceStatus, MatchType,
+    MissedPolicy, Node, NodeStatus, Route, SecretRef, Service, Slot, compute_config_hash,
+};
+use anyhow::{Context, anyhow};
+use chrono::{DateTime, Duration, Utc};
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    pool: PgPool,
+}
+
+impl Store {
+    pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect(database_url)
+            .await
+            .context("connecting to cluster Postgres database")?;
+        Ok(Self { pool })
+    }
+
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub async fn migrate(&self) -> anyhow::Result<()> {
+        sqlx::migrate!("../../migrations")
+            .run(&self.pool)
+            .await
+            .context("running cluster database migrations")?;
+        Ok(())
+    }
+
+    pub async fn get_revision(&self) -> anyhow::Result<i64> {
+        let rev: i64 = sqlx::query_scalar("SELECT revision FROM cluster_state WHERE id = 1")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(rev)
+    }
+
+    async fn bump_revision(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<i64> {
+        let rev: i64 = sqlx::query_scalar(
+            "UPDATE cluster_state SET revision = revision + 1, updated_at = now() WHERE id = 1 RETURNING revision",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(rev)
+    }
+
+    /// Atomically acquires or renews a short-lived lease row (e.g. `leader`).
+    /// Works identically with 1, 2, or N nodes without Raft quorum.
+    pub async fn try_acquire_lease(
+        &self,
+        lease_name: &str,
+        node_id: &str,
+        ttl: Duration,
+    ) -> anyhow::Result<bool> {
+        let expires_at = Utc::now() + ttl;
+        let row = sqlx::query(
+            r#"
+            INSERT INTO leases (name, holder_node_id, expires_at)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (name) DO UPDATE
+            SET holder_node_id = EXCLUDED.holder_node_id,
+                expires_at = EXCLUDED.expires_at
+            WHERE leases.holder_node_id = $2
+               OR leases.expires_at < now()
+            RETURNING holder_node_id
+            "#,
+        )
+        .bind(lease_name)
+        .bind(node_id)
+        .bind(expires_at)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn lease_holder(&self, lease_name: &str) -> anyhow::Result<Option<String>> {
+        let holder: Option<String> = sqlx::query_scalar(
+            "SELECT holder_node_id FROM leases WHERE name = $1 AND expires_at >= now()",
+        )
+        .bind(lease_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(holder)
+    }
+
+    // ---- Nodes ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_node(
+        &self,
+        id: &str,
+        vpc_ip: &str,
+        tailscale_ip: Option<&str>,
+        admin_port: i32,
+        az: &str,
+        cpu_millicores: i32,
+        memory_mb: i32,
+        agent_version: &str,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO nodes (id, vpc_ip, tailscale_ip, admin_port, az, status, cpu_millicores, memory_mb, agent_version, last_heartbeat_at)
+            VALUES ($1, $2, $3, $4, $5, 'ready', $6, $7, $8, now())
+            ON CONFLICT (id) DO UPDATE SET
+                vpc_ip = EXCLUDED.vpc_ip,
+                tailscale_ip = COALESCE(EXCLUDED.tailscale_ip, nodes.tailscale_ip),
+                admin_port = EXCLUDED.admin_port,
+                az = EXCLUDED.az,
+                cpu_millicores = EXCLUDED.cpu_millicores,
+                memory_mb = EXCLUDED.memory_mb,
+                agent_version = EXCLUDED.agent_version,
+                status = CASE WHEN nodes.status = 'draining' THEN 'draining' ELSE 'ready' END,
+                last_heartbeat_at = now()
+            "#,
+        )
+        .bind(id)
+        .bind(vpc_ip)
+        .bind(tailscale_ip)
+        .bind(admin_port)
+        .bind(az)
+        .bind(cpu_millicores)
+        .bind(memory_mb)
+        .bind(agent_version)
+        .execute(&mut *tx)
+        .await?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn heartbeat_node(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE nodes SET last_heartbeat_at = now(), status = CASE WHEN status = 'offline' THEN 'ready' ELSE status END WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_stale_nodes_offline(
+        &self,
+        stale_after: Duration,
+    ) -> anyhow::Result<Vec<String>> {
+        let cutoff = Utc::now() - stale_after;
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(
+            "UPDATE nodes SET status = 'offline' WHERE status = 'ready' AND last_heartbeat_at < $1 RETURNING id",
+        )
+        .bind(cutoff)
+        .fetch_all(&mut *tx)
+        .await?;
+        let ids: Vec<String> = rows.into_iter().map(|r| r.get("id")).collect();
+        if !ids.is_empty() {
+            Self::bump_revision(&mut tx).await?;
+        }
+        tx.commit().await?;
+        Ok(ids)
+    }
+
+    pub async fn set_node_status(&self, id: &str, status: NodeStatus) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let res = sqlx::query("UPDATE nodes SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(status.as_str())
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() > 0 {
+            Self::bump_revision(&mut tx).await?;
+        }
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn remove_node(&self, id: &str) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM instances WHERE node_id = $1 AND status IN ('starting', 'healthy', 'draining')",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if active > 0 {
+            return Err(anyhow!(
+                "node '{id}' still has {active} live instance(s); drain it first"
+            ));
+        }
+        sqlx::query("DELETE FROM instances WHERE node_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM cron_runs WHERE node_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let res = sqlx::query("DELETE FROM nodes WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(anyhow!("node '{id}' not found"));
+        }
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_nodes(&self) -> anyhow::Result<Vec<Node>> {
+        let rows = sqlx::query(
+            "SELECT id, vpc_ip, tailscale_ip, admin_port, az, status, cpu_millicores, memory_mb, agent_version, last_heartbeat_at FROM nodes ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(row_to_node).collect()
+    }
+
+    // ---- Services & Routes ----
+
+    pub async fn apply_service(
+        &self,
+        name: &str,
+        spec: &ServiceManifest,
+    ) -> anyhow::Result<(Service, bool)> {
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query(
+            "SELECT image, secrets_digest, config_hash, desired_generation, active_slot FROM services WHERE name = $1",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let (prev_image, secrets_digest, prev_hash, prev_gen, active_slot) = match existing {
+            Some(row) => (
+                Some(row.get::<String, _>("image")),
+                row.get::<String, _>("secrets_digest"),
+                row.get::<String, _>("config_hash"),
+                row.get::<i64, _>("desired_generation"),
+                Slot::parse(&row.get::<String, _>("active_slot")).unwrap_or(Slot::Blue),
+            ),
+            None => (None, String::new(), String::new(), 0, Slot::Blue),
+        };
+
+        let config_hash = compute_config_hash(
+            &spec.image,
+            spec.port,
+            &spec.command,
+            &spec.env,
+            &spec.secrets,
+            &secrets_digest,
+            spec.iam_role_arn.as_deref(),
+            spec.memory_mb,
+            spec.cpu_weight,
+            spec.scratch_mb,
+        );
+
+        let changed = prev_hash != config_hash;
+        let next_gen = if prev_gen == 0 {
+            1
+        } else if changed {
+            prev_gen + 1
+        } else {
+            prev_gen
+        };
+
+        let previous_image = if changed { prev_image.clone() } else { None };
+
+        sqlx::query(
+            r#"
+            INSERT INTO services (
+                name, image, replicas, strategy, active_slot, container_port, health_path,
+                drain_seconds, deploy_timeout_seconds, spread_across_nodes, cpu_weight,
+                memory_mb, scratch_mb, iam_role_arn, depends_on, command, env_json,
+                secret_refs, secrets_digest, config_hash, desired_generation, previous_image, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10, $11,
+                $12, $13, $14, $15, $16, $17,
+                $18, $19, $20, $21, $22, now()
+            )
+            ON CONFLICT (name) DO UPDATE SET
+                image = EXCLUDED.image,
+                replicas = EXCLUDED.replicas,
+                strategy = EXCLUDED.strategy,
+                container_port = EXCLUDED.container_port,
+                health_path = EXCLUDED.health_path,
+                drain_seconds = EXCLUDED.drain_seconds,
+                deploy_timeout_seconds = EXCLUDED.deploy_timeout_seconds,
+                spread_across_nodes = EXCLUDED.spread_across_nodes,
+                cpu_weight = EXCLUDED.cpu_weight,
+                memory_mb = EXCLUDED.memory_mb,
+                scratch_mb = EXCLUDED.scratch_mb,
+                iam_role_arn = EXCLUDED.iam_role_arn,
+                depends_on = EXCLUDED.depends_on,
+                command = EXCLUDED.command,
+                env_json = EXCLUDED.env_json,
+                secret_refs = EXCLUDED.secret_refs,
+                config_hash = EXCLUDED.config_hash,
+                desired_generation = EXCLUDED.desired_generation,
+                previous_image = COALESCE(EXCLUDED.previous_image, services.previous_image),
+                updated_at = now()
+            "#,
+        )
+        .bind(name)
+        .bind(&spec.image)
+        .bind(spec.replicas)
+        .bind(spec.strategy.as_str())
+        .bind(active_slot.as_str())
+        .bind(spec.port)
+        .bind(&spec.health_path)
+        .bind(spec.drain_seconds)
+        .bind(spec.deploy_timeout_seconds)
+        .bind(spec.spread_across_nodes)
+        .bind(spec.cpu_weight)
+        .bind(spec.memory_mb)
+        .bind(spec.scratch_mb)
+        .bind(&spec.iam_role_arn)
+        .bind(serde_json::to_value(&spec.depends_on)?)
+        .bind(serde_json::to_value(&spec.command)?)
+        .bind(serde_json::to_value(&spec.env)?)
+        .bind(serde_json::to_value(&spec.secrets)?)
+        .bind(&secrets_digest)
+        .bind(&config_hash)
+        .bind(next_gen)
+        .bind(&previous_image)
+        .execute(&mut *tx)
+        .await?;
+
+        // Sync routes while preserving current blue/green weights if routes exist.
+        let (blue_w, green_w): (i16, i16) = match active_slot {
+            Slot::Blue => (100, 0),
+            Slot::Green => (0, 100),
+        };
+        sqlx::query("DELETE FROM routes WHERE service_name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        for r in &spec.routes {
+            sqlx::query(
+                r#"
+                INSERT INTO routes (host, path, match_type, service_name, blue_weight, green_weight, preserve_host)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (host, path, match_type) DO UPDATE SET
+                    service_name = EXCLUDED.service_name,
+                    blue_weight = EXCLUDED.blue_weight,
+                    green_weight = EXCLUDED.green_weight,
+                    preserve_host = EXCLUDED.preserve_host
+                "#,
+            )
+            .bind(&r.host)
+            .bind(&r.path)
+            .bind(r.match_type.as_str())
+            .bind(name)
+            .bind(blue_w)
+            .bind(green_w)
+            .bind(r.preserve_host)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if changed {
+            let target_slot = match spec.strategy {
+                DeployStrategy::Rolling => active_slot,
+                DeployStrategy::BlueGreen => {
+                    if prev_gen == 0 {
+                        active_slot
+                    } else {
+                        active_slot.other()
+                    }
+                }
+            };
+            sqlx::query(
+                r#"
+                INSERT INTO deployments (service_name, from_image, to_image, strategy, target_slot, generation, status)
+                VALUES ($1, $2, $3, $4, $5, $6, 'in_progress')
+                "#,
+            )
+            .bind(name)
+            .bind(&prev_image)
+            .bind(&spec.image)
+            .bind(spec.strategy.as_str())
+            .bind(target_slot.as_str())
+            .bind(next_gen)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        Self::bump_revision(&mut tx).await?;
+        let svc_row = sqlx::query("SELECT * FROM services WHERE name = $1")
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((row_to_service(svc_row)?, changed))
+    }
+
+    pub async fn get_service(&self, name: &str) -> anyhow::Result<Option<Service>> {
+        let row = sqlx::query("SELECT * FROM services WHERE name = $1")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(row_to_service).transpose()
+    }
+
+    pub async fn list_services(&self) -> anyhow::Result<Vec<Service>> {
+        let rows = sqlx::query("SELECT * FROM services ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter().map(row_to_service).collect()
+    }
+
+    pub async fn deploy_service_image(
+        &self,
+        name: &str,
+        image: &str,
+        strategy_override: Option<DeployStrategy>,
+    ) -> anyhow::Result<Deployment> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT * FROM services WHERE name = $1 FOR UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| anyhow!("service '{name}' not found"))?;
+        let svc = row_to_service(row)?;
+        let strategy = strategy_override.unwrap_or(svc.strategy);
+        let next_gen = svc.desired_generation + 1;
+        let target_slot = match strategy {
+            DeployStrategy::Rolling => svc.active_slot,
+            DeployStrategy::BlueGreen => svc.active_slot.other(),
+        };
+        let new_hash = compute_config_hash(
+            image,
+            svc.container_port,
+            &svc.command,
+            &svc.env,
+            &svc.secret_refs,
+            &svc.secrets_digest,
+            svc.iam_role_arn.as_deref(),
+            svc.memory_mb,
+            svc.cpu_weight,
+            svc.scratch_mb,
+        );
+
+        sqlx::query(
+            r#"
+            UPDATE services
+            SET previous_image = image,
+                image = $2,
+                strategy = $3,
+                config_hash = $4,
+                desired_generation = $5,
+                updated_at = now()
+            WHERE name = $1
+            "#,
+        )
+        .bind(name)
+        .bind(image)
+        .bind(strategy.as_str())
+        .bind(&new_hash)
+        .bind(next_gen)
+        .execute(&mut *tx)
+        .await?;
+
+        let dep_row = sqlx::query(
+            r#"
+            INSERT INTO deployments (service_name, from_image, to_image, strategy, target_slot, generation, status)
+            VALUES ($1, $2, $3, $4, $5, $6, 'in_progress')
+            RETURNING *
+            "#,
+        )
+        .bind(name)
+        .bind(&svc.image)
+        .bind(image)
+        .bind(strategy.as_str())
+        .bind(target_slot.as_str())
+        .bind(next_gen)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        row_to_deployment(dep_row)
+    }
+
+    pub async fn restart_service(&self, name: &str) -> anyhow::Result<i64> {
+        let mut tx = self.pool.begin().await?;
+        let next_gen: Option<i64> = sqlx::query_scalar(
+            "UPDATE services SET desired_generation = desired_generation + 1, updated_at = now() WHERE name = $1 RETURNING desired_generation",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let next_gen = next_gen.ok_or_else(|| anyhow!("service '{name}' not found"))?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(next_gen)
+    }
+
+    pub async fn scale_service(&self, name: &str, replicas: i32) -> anyhow::Result<()> {
+        if replicas < 0 {
+            return Err(anyhow!("replicas cannot be negative"));
+        }
+        let mut tx = self.pool.begin().await?;
+        let res =
+            sqlx::query("UPDATE services SET replicas = $2, updated_at = now() WHERE name = $1")
+                .bind(name)
+                .bind(replicas)
+                .execute(&mut *tx)
+                .await?;
+        if res.rows_affected() == 0 {
+            return Err(anyhow!("service '{name}' not found"));
+        }
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn update_service_secrets_digest(
+        &self,
+        name: &str,
+        new_secrets_digest: &str,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT * FROM services WHERE name = $1 FOR UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let svc = row_to_service(row)?;
+        if svc.secrets_digest == new_secrets_digest {
+            return Ok(false);
+        }
+        let new_hash = compute_config_hash(
+            &svc.image,
+            svc.container_port,
+            &svc.command,
+            &svc.env,
+            &svc.secret_refs,
+            new_secrets_digest,
+            svc.iam_role_arn.as_deref(),
+            svc.memory_mb,
+            svc.cpu_weight,
+            svc.scratch_mb,
+        );
+        let next_gen = svc.desired_generation + 1;
+        sqlx::query(
+            "UPDATE services SET secrets_digest = $2, config_hash = $3, desired_generation = $4, updated_at = now() WHERE name = $1",
+        )
+        .bind(name)
+        .bind(new_secrets_digest)
+        .bind(&new_hash)
+        .bind(next_gen)
+        .execute(&mut *tx)
+        .await?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Atomically flips active traffic slot for a blue-green service.
+    pub async fn promote_blue_green(&self, name: &str) -> anyhow::Result<Slot> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT active_slot FROM services WHERE name = $1 FOR UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| anyhow!("service '{name}' not found"))?;
+        let current = Slot::parse(&row.get::<String, _>("active_slot")).unwrap_or(Slot::Blue);
+        let next = current.other();
+        let (blue_w, green_w): (i16, i16) = match next {
+            Slot::Blue => (100, 0),
+            Slot::Green => (0, 100),
+        };
+        sqlx::query("UPDATE services SET active_slot = $2, updated_at = now() WHERE name = $1")
+            .bind(name)
+            .bind(next.as_str())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE routes SET blue_weight = $2, green_weight = $3 WHERE service_name = $1",
+        )
+        .bind(name)
+        .bind(blue_w)
+        .bind(green_w)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE deployments SET status = 'succeeded', finished_at = now() WHERE service_name = $1 AND status IN ('in_progress', 'awaiting_cutover')",
+        )
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(next)
+    }
+
+    pub async fn rollback_service(
+        &self,
+        name: &str,
+        reason: Option<&str>,
+        log_tail: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT * FROM services WHERE name = $1 FOR UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| anyhow!("service '{name}' not found"))?;
+        let svc = row_to_service(row)?;
+        let prev = svc
+            .previous_image
+            .clone()
+            .ok_or_else(|| anyhow!("service '{name}' has no previous image to roll back to"))?;
+
+        let new_hash = compute_config_hash(
+            &prev,
+            svc.container_port,
+            &svc.command,
+            &svc.env,
+            &svc.secret_refs,
+            &svc.secrets_digest,
+            svc.iam_role_arn.as_deref(),
+            svc.memory_mb,
+            svc.cpu_weight,
+            svc.scratch_mb,
+        );
+        let next_gen = svc.desired_generation + 1;
+
+        sqlx::query(
+            r#"
+            UPDATE services
+            SET image = $2,
+                config_hash = $3,
+                desired_generation = $4,
+                updated_at = now()
+            WHERE name = $1
+            "#,
+        )
+        .bind(name)
+        .bind(&prev)
+        .bind(&new_hash)
+        .bind(next_gen)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE deployments
+            SET status = 'rolled_back',
+                failure_reason = COALESCE($2, failure_reason),
+                failure_log_tail = COALESCE($3, failure_log_tail),
+                finished_at = now()
+            WHERE service_name = $1 AND status IN ('in_progress', 'awaiting_cutover')
+            "#,
+        )
+        .bind(name)
+        .bind(reason)
+        .bind(log_tail)
+        .execute(&mut *tx)
+        .await?;
+
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(prev)
+    }
+
+    pub async fn set_route_weights(
+        &self,
+        service_name: &str,
+        blue_weight: i16,
+        green_weight: i16,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE routes SET blue_weight = $2, green_weight = $3 WHERE service_name = $1",
+        )
+        .bind(service_name)
+        .bind(blue_weight)
+        .bind(green_weight)
+        .execute(&mut *tx)
+        .await?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_routes(&self) -> anyhow::Result<Vec<Route>> {
+        let rows = sqlx::query("SELECT * FROM routes ORDER BY host, path")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter().map(row_to_route).collect()
+    }
+
+    // ---- Instances ----
+
+    pub async fn insert_instance(&self, inst: &Instance) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO instances (
+                id, service_name, node_id, slot, generation, image, config_hash,
+                secrets_digest, host_port, container_id, status, started_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now(), now())
+            "#,
+        )
+        .bind(&inst.id)
+        .bind(&inst.service_name)
+        .bind(&inst.node_id)
+        .bind(inst.slot.as_str())
+        .bind(inst.generation)
+        .bind(&inst.image)
+        .bind(&inst.config_hash)
+        .bind(&inst.secrets_digest)
+        .bind(inst.host_port)
+        .bind(&inst.container_id)
+        .bind(inst.status.as_str())
+        .execute(&mut *tx)
+        .await?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn update_instance_running(
+        &self,
+        id: &str,
+        container_id: &str,
+        host_port: Option<i32>,
+        status: InstanceStatus,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE instances SET container_id = $2, host_port = COALESCE($3, host_port), status = $4, updated_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(container_id)
+        .bind(host_port)
+        .bind(status.as_str())
+        .execute(&mut *tx)
+        .await?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn start_instance_drain(&self, id: &str) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE instances SET status = 'draining', drain_started_at = COALESCE(drain_started_at, now()), updated_at = now() WHERE id = $1 AND status IN ('starting', 'healthy')",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn finish_instance(
+        &self,
+        id: &str,
+        status: InstanceStatus,
+        exit_reason: Option<&str>,
+        exit_code: Option<i32>,
+        log_tail: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            UPDATE instances
+            SET status = $2,
+                exit_reason = $3,
+                exit_code = $4,
+                log_tail = $5,
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(status.as_str())
+        .bind(exit_reason)
+        .bind(exit_code)
+        .bind(log_tail)
+        .execute(&mut *tx)
+        .await?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_instances(
+        &self,
+        service_name: Option<&str>,
+        live_only: bool,
+    ) -> anyhow::Result<Vec<Instance>> {
+        let rows = match (service_name, live_only) {
+            (Some(svc), true) => {
+                sqlx::query("SELECT * FROM instances WHERE service_name = $1 AND status IN ('starting', 'healthy', 'draining') ORDER BY started_at DESC")
+                    .bind(svc)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (Some(svc), false) => {
+                sqlx::query("SELECT * FROM instances WHERE service_name = $1 ORDER BY started_at DESC LIMIT 50")
+                    .bind(svc)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (None, true) => {
+                sqlx::query("SELECT * FROM instances WHERE status IN ('starting', 'healthy', 'draining') ORDER BY service_name, started_at DESC")
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            (None, false) => {
+                sqlx::query("SELECT * FROM instances ORDER BY started_at DESC LIMIT 200")
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        };
+        rows.into_iter().map(row_to_instance).collect()
+    }
+
+    // ---- Deployments ----
+
+    pub async fn list_deployments(
+        &self,
+        service_name: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<Deployment>> {
+        let rows = sqlx::query(
+            "SELECT * FROM deployments WHERE service_name = $1 ORDER BY created_at DESC LIMIT $2",
+        )
+        .bind(service_name)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(row_to_deployment).collect()
+    }
+
+    pub async fn active_deployment(
+        &self,
+        service_name: &str,
+    ) -> anyhow::Result<Option<Deployment>> {
+        let row = sqlx::query(
+            "SELECT * FROM deployments WHERE service_name = $1 AND status IN ('in_progress', 'awaiting_cutover') ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(service_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(row_to_deployment).transpose()
+    }
+
+    pub async fn update_deployment_status(
+        &self,
+        id: i64,
+        status: DeploymentStatus,
+        failure_reason: Option<&str>,
+        failure_log_tail: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let finished = matches!(
+            status,
+            DeploymentStatus::Succeeded | DeploymentStatus::RolledBack | DeploymentStatus::Failed
+        );
+        sqlx::query(
+            r#"
+            UPDATE deployments
+            SET status = $2,
+                failure_reason = COALESCE($3, failure_reason),
+                failure_log_tail = COALESCE($4, failure_log_tail),
+                finished_at = CASE WHEN $5 THEN now() ELSE finished_at END
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(status.as_str())
+        .bind(failure_reason)
+        .bind(failure_log_tail)
+        .bind(finished)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // ---- Cron Jobs ----
+
+    pub async fn apply_cron_job(&self, name: &str, spec: &CronManifest) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO cron_jobs (
+                name, schedule, timezone, image, command, env_json, secret_refs, iam_role_arn,
+                memory_mb, concurrency_policy, missed_policy, starting_deadline_seconds,
+                start_timeout_seconds, max_runtime_seconds, suspended, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12,
+                $13, $14, $15, now()
+            )
+            ON CONFLICT (name) DO UPDATE SET
+                schedule = EXCLUDED.schedule,
+                timezone = EXCLUDED.timezone,
+                image = EXCLUDED.image,
+                command = EXCLUDED.command,
+                env_json = EXCLUDED.env_json,
+                secret_refs = EXCLUDED.secret_refs,
+                iam_role_arn = EXCLUDED.iam_role_arn,
+                memory_mb = EXCLUDED.memory_mb,
+                concurrency_policy = EXCLUDED.concurrency_policy,
+                missed_policy = EXCLUDED.missed_policy,
+                starting_deadline_seconds = EXCLUDED.starting_deadline_seconds,
+                start_timeout_seconds = EXCLUDED.start_timeout_seconds,
+                max_runtime_seconds = EXCLUDED.max_runtime_seconds,
+                suspended = EXCLUDED.suspended,
+                updated_at = now()
+            "#,
+        )
+        .bind(name)
+        .bind(&spec.schedule)
+        .bind(&spec.timezone)
+        .bind(&spec.image)
+        .bind(serde_json::to_value(&spec.command)?)
+        .bind(serde_json::to_value(&spec.env)?)
+        .bind(serde_json::to_value(&spec.secrets)?)
+        .bind(&spec.iam_role_arn)
+        .bind(spec.memory_mb)
+        .bind(spec.concurrency_policy.as_str())
+        .bind(spec.missed_policy.as_str())
+        .bind(spec.starting_deadline_seconds)
+        .bind(spec.start_timeout_seconds)
+        .bind(spec.max_runtime_seconds)
+        .bind(spec.suspended)
+        .execute(&mut *tx)
+        .await?;
+        Self::bump_revision(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_cron_jobs(&self) -> anyhow::Result<Vec<CronJob>> {
+        let rows = sqlx::query("SELECT * FROM cron_jobs ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter().map(row_to_cron_job).collect()
+    }
+
+    pub async fn get_cron_job(&self, name: &str) -> anyhow::Result<Option<CronJob>> {
+        let row = sqlx::query("SELECT * FROM cron_jobs WHERE name = $1")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(row_to_cron_job).transpose()
+    }
+
+    pub async fn set_cron_suspended(&self, name: &str, suspended: bool) -> anyhow::Result<bool> {
+        let res =
+            sqlx::query("UPDATE cron_jobs SET suspended = $2, updated_at = now() WHERE name = $1")
+                .bind(name)
+                .bind(suspended)
+                .execute(&self.pool)
+                .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Atomically claims a scheduled tick. Postgres `UNIQUE (cron_job_name, scheduled_at)`
+    /// mathematically prevents double execution across nodes.
+    pub async fn claim_cron_run(
+        &self,
+        cron_job_name: &str,
+        scheduled_at: DateTime<Utc>,
+        node_id: &str,
+    ) -> anyhow::Result<Option<CronRun>> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            INSERT INTO cron_runs (cron_job_name, scheduled_at, node_id, status)
+            VALUES ($1, $2, $3, 'starting')
+            ON CONFLICT (cron_job_name, scheduled_at) DO NOTHING
+            RETURNING *
+            "#,
+        )
+        .bind(cron_job_name)
+        .bind(scheduled_at)
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if row.is_some() {
+            sqlx::query(
+                "UPDATE cron_jobs SET last_scheduled_at = GREATEST(COALESCE(last_scheduled_at, $2), $2) WHERE name = $1",
+            )
+            .bind(cron_job_name)
+            .bind(scheduled_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        row.map(row_to_cron_run).transpose()
+    }
+
+    pub async fn active_cron_runs(&self, cron_job_name: &str) -> anyhow::Result<Vec<CronRun>> {
+        let rows = sqlx::query(
+            "SELECT * FROM cron_runs WHERE cron_job_name = $1 AND status IN ('starting', 'running') ORDER BY started_at DESC",
+        )
+        .bind(cron_job_name)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(row_to_cron_run).collect()
+    }
+
+    pub async fn update_cron_run_started(
+        &self,
+        run_id: i64,
+        container_id: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query("UPDATE cron_runs SET container_id = $2, status = 'running' WHERE id = $1")
+            .bind(run_id)
+            .bind(container_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn finish_cron_run(
+        &self,
+        run_id: i64,
+        status: CronRunStatus,
+        exit_code: Option<i32>,
+        log_tail: Option<&str>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE cron_runs SET status = $2, exit_code = $3, log_tail = $4, finished_at = now() WHERE id = $1",
+        )
+        .bind(run_id)
+        .bind(status.as_str())
+        .bind(exit_code)
+        .bind(log_tail)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_cron_runs(
+        &self,
+        cron_job_name: Option<&str>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<CronRun>> {
+        let rows = match cron_job_name {
+            Some(name) => {
+                sqlx::query("SELECT * FROM cron_runs WHERE cron_job_name = $1 ORDER BY started_at DESC LIMIT $2")
+                    .bind(name)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            None => {
+                sqlx::query("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT $1")
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        };
+        rows.into_iter().map(row_to_cron_run).collect()
+    }
+
+    // ---- Events ----
+
+    pub async fn record_event(
+        &self,
+        kind: &str,
+        service_name: Option<&str>,
+        node_id: Option<&str>,
+        instance_id: Option<&str>,
+        message: &str,
+        metadata: Value,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO events (kind, service_name, node_id, instance_id, message, metadata) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(kind)
+        .bind(service_name)
+        .bind(node_id)
+        .bind(instance_id)
+        .bind(message)
+        .bind(metadata)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_events(
+        &self,
+        service_name: Option<&str>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<ClusterEvent>> {
+        let rows = match service_name {
+            Some(svc) => {
+                sqlx::query(
+                    "SELECT * FROM events WHERE service_name = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
+                )
+                .bind(svc)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query("SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT $1")
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| ClusterEvent {
+                id: r.get("id"),
+                kind: r.get("kind"),
+                service_name: r.get("service_name"),
+                node_id: r.get("node_id"),
+                instance_id: r.get("instance_id"),
+                message: r.get("message"),
+                metadata: r.get("metadata"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    // ---- Snapshot ----
+
+    pub async fn load_snapshot(&self) -> anyhow::Result<ClusterSnapshot> {
+        let revision = self.get_revision().await?;
+        let nodes = self.list_nodes().await?;
+        let services = self.list_services().await?;
+        let instances = self.list_instances(None, true).await?;
+        let routes = self.list_routes().await?;
+        Ok(ClusterSnapshot {
+            revision,
+            captured_at: Utc::now(),
+            nodes,
+            services,
+            instances,
+            routes,
+        })
+    }
+}
+
+fn row_to_node(r: sqlx::postgres::PgRow) -> anyhow::Result<Node> {
+    let status_str: String = r.get("status");
+    Ok(Node {
+        id: r.get("id"),
+        vpc_ip: r.get("vpc_ip"),
+        tailscale_ip: r.get("tailscale_ip"),
+        admin_port: r.get("admin_port"),
+        az: r.get("az"),
+        status: NodeStatus::parse(&status_str)
+            .ok_or_else(|| anyhow!("invalid node status '{status_str}'"))?,
+        cpu_millicores: r.get("cpu_millicores"),
+        memory_mb: r.get("memory_mb"),
+        agent_version: r.get("agent_version"),
+        last_heartbeat_at: r.get("last_heartbeat_at"),
+    })
+}
+
+fn row_to_service(r: sqlx::postgres::PgRow) -> anyhow::Result<Service> {
+    let strategy_str: String = r.get("strategy");
+    let slot_str: String = r.get("active_slot");
+    let depends_on: Vec<String> = serde_json::from_value(r.get("depends_on"))?;
+    let command: Vec<String> = serde_json::from_value(r.get("command"))?;
+    let env: BTreeMap<String, String> = serde_json::from_value(r.get("env_json"))?;
+    let secret_refs: Vec<SecretRef> = serde_json::from_value(r.get("secret_refs"))?;
+    Ok(Service {
+        name: r.get("name"),
+        image: r.get("image"),
+        replicas: r.get("replicas"),
+        strategy: DeployStrategy::parse(&strategy_str)
+            .ok_or_else(|| anyhow!("invalid strategy '{strategy_str}'"))?,
+        active_slot: Slot::parse(&slot_str).ok_or_else(|| anyhow!("invalid slot '{slot_str}'"))?,
+        container_port: r.get("container_port"),
+        health_path: r.get("health_path"),
+        drain_seconds: r.get("drain_seconds"),
+        deploy_timeout_seconds: r.get("deploy_timeout_seconds"),
+        spread_across_nodes: r.get("spread_across_nodes"),
+        cpu_weight: r.get("cpu_weight"),
+        memory_mb: r.get("memory_mb"),
+        scratch_mb: r.get("scratch_mb"),
+        iam_role_arn: r.get("iam_role_arn"),
+        depends_on,
+        command,
+        env,
+        secret_refs,
+        secrets_digest: r.get("secrets_digest"),
+        config_hash: r.get("config_hash"),
+        desired_generation: r.get("desired_generation"),
+        previous_image: r.get("previous_image"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+fn row_to_instance(r: sqlx::postgres::PgRow) -> anyhow::Result<Instance> {
+    let slot_str: String = r.get("slot");
+    let status_str: String = r.get("status");
+    Ok(Instance {
+        id: r.get("id"),
+        service_name: r.get("service_name"),
+        node_id: r.get("node_id"),
+        slot: Slot::parse(&slot_str).ok_or_else(|| anyhow!("invalid slot '{slot_str}'"))?,
+        generation: r.get("generation"),
+        image: r.get("image"),
+        config_hash: r.get("config_hash"),
+        secrets_digest: r.get("secrets_digest"),
+        host_port: r.get("host_port"),
+        container_id: r.get("container_id"),
+        status: InstanceStatus::parse(&status_str)
+            .ok_or_else(|| anyhow!("invalid instance status '{status_str}'"))?,
+        exit_reason: r.get("exit_reason"),
+        exit_code: r.get("exit_code"),
+        log_tail: r.get("log_tail"),
+        drain_started_at: r.get("drain_started_at"),
+        started_at: r.get("started_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+fn row_to_route(r: sqlx::postgres::PgRow) -> anyhow::Result<Route> {
+    let mt: String = r.get("match_type");
+    Ok(Route {
+        id: r.get("id"),
+        host: r.get("host"),
+        path: r.get("path"),
+        match_type: MatchType::parse(&mt).ok_or_else(|| anyhow!("invalid match_type '{mt}'"))?,
+        service_name: r.get("service_name"),
+        blue_weight: r.get("blue_weight"),
+        green_weight: r.get("green_weight"),
+        preserve_host: r.get("preserve_host"),
+    })
+}
+
+fn row_to_deployment(r: sqlx::postgres::PgRow) -> anyhow::Result<Deployment> {
+    let strategy_str: String = r.get("strategy");
+    let slot_str: String = r.get("target_slot");
+    let status_str: String = r.get("status");
+    Ok(Deployment {
+        id: r.get("id"),
+        service_name: r.get("service_name"),
+        from_image: r.get("from_image"),
+        to_image: r.get("to_image"),
+        strategy: DeployStrategy::parse(&strategy_str)
+            .ok_or_else(|| anyhow!("invalid strategy '{strategy_str}'"))?,
+        target_slot: Slot::parse(&slot_str).ok_or_else(|| anyhow!("invalid slot '{slot_str}'"))?,
+        generation: r.get("generation"),
+        status: DeploymentStatus::parse(&status_str)
+            .ok_or_else(|| anyhow!("invalid deployment status '{status_str}'"))?,
+        failure_reason: r.get("failure_reason"),
+        failure_log_tail: r.get("failure_log_tail"),
+        created_at: r.get("created_at"),
+        finished_at: r.get("finished_at"),
+    })
+}
+
+fn row_to_cron_job(r: sqlx::postgres::PgRow) -> anyhow::Result<CronJob> {
+    let cp: String = r.get("concurrency_policy");
+    let mp: String = r.get("missed_policy");
+    Ok(CronJob {
+        name: r.get("name"),
+        schedule: r.get("schedule"),
+        timezone: r.get("timezone"),
+        image: r.get("image"),
+        command: serde_json::from_value(r.get("command"))?,
+        env: serde_json::from_value(r.get("env_json"))?,
+        secret_refs: serde_json::from_value(r.get("secret_refs"))?,
+        iam_role_arn: r.get("iam_role_arn"),
+        memory_mb: r.get("memory_mb"),
+        concurrency_policy: ConcurrencyPolicy::parse(&cp)
+            .ok_or_else(|| anyhow!("invalid concurrency_policy '{cp}'"))?,
+        missed_policy: MissedPolicy::parse(&mp)
+            .ok_or_else(|| anyhow!("invalid missed_policy '{mp}'"))?,
+        starting_deadline_seconds: r.get("starting_deadline_seconds"),
+        start_timeout_seconds: r.get("start_timeout_seconds"),
+        max_runtime_seconds: r.get("max_runtime_seconds"),
+        suspended: r.get("suspended"),
+        last_scheduled_at: r.get("last_scheduled_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+fn row_to_cron_run(r: sqlx::postgres::PgRow) -> anyhow::Result<CronRun> {
+    let st: String = r.get("status");
+    Ok(CronRun {
+        id: r.get("id"),
+        cron_job_name: r.get("cron_job_name"),
+        scheduled_at: r.get("scheduled_at"),
+        node_id: r.get("node_id"),
+        container_id: r.get("container_id"),
+        status: CronRunStatus::parse(&st)
+            .ok_or_else(|| anyhow!("invalid cron run status '{st}'"))?,
+        exit_code: r.get("exit_code"),
+        log_tail: r.get("log_tail"),
+        started_at: r.get("started_at"),
+        finished_at: r.get("finished_at"),
+    })
+}

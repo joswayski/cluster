@@ -1,0 +1,389 @@
+use arc_swap::ArcSwap;
+use chrono::{TimeZone, Utc};
+use cluster_agent::cron_runner::CronRunner;
+use cluster_agent::iam::LocalIamBroker;
+use cluster_agent::reconciler::{Agent, AgentConfig};
+use cluster_agent::secrets::MemorySecretsProvider;
+use cluster_core::{
+    ClusterManifest, DeployStrategy, DeploymentStatus, InstanceStatus, NodeStatus, Slot, Store,
+};
+use cluster_proxy::RoutingTable;
+use cluster_runtime::MemoryRuntime;
+use std::sync::Arc;
+
+async fn setup_test_store() -> Option<Store> {
+    let url = std::env::var("TEST_DATABASE_URL").ok()?;
+    let store = Store::connect(&url).await.expect("connect test postgres");
+    store.migrate().await.expect("run migrations");
+    // Truncate tables for clean isolated test state.
+    sqlx::query(
+        "TRUNCATE events, cron_runs, cron_jobs, deployments, routes, instances, services, nodes, leases RESTART IDENTITY CASCADE",
+    )
+    .execute(store.pool())
+    .await
+    .expect("truncate tables");
+    sqlx::query("UPDATE cluster_state SET revision = 1 WHERE id = 1")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    Some(store)
+}
+
+fn make_agent(
+    node_id: &str,
+    vpc_ip: &str,
+    store: Store,
+    runtime: Arc<MemoryRuntime>,
+    secrets: Arc<MemorySecretsProvider>,
+    min_drain_ms: i64,
+) -> Agent {
+    let cache_path = std::env::temp_dir()
+        .join(format!(
+            "cluster-test-{node_id}-{}.json",
+            uuid::Uuid::new_v4()
+        ))
+        .to_string_lossy()
+        .to_string();
+    let cfg = AgentConfig {
+        node_id: node_id.into(),
+        vpc_ip: vpc_ip.into(),
+        az: "us-east-1a".into(),
+        cache_path,
+        min_drain_propagation_ms: min_drain_ms,
+        skip_http_health_probe: true,
+        ..Default::default()
+    };
+    let table = Arc::new(ArcSwap::from_pointee(RoutingTable::empty(node_id)));
+    Agent::new(
+        cfg,
+        store,
+        runtime,
+        secrets,
+        LocalIamBroker::new(None),
+        table,
+    )
+}
+
+#[tokio::test]
+async fn end_to_end_2node_rolling_bluegreen_rollback_secrets_cron_and_drain() {
+    let Some(store) = setup_test_store().await else {
+        eprintln!("skipping Postgres e2e test (set TEST_DATABASE_URL to run)");
+        return;
+    };
+
+    let rt1 = Arc::new(MemoryRuntime::new());
+    let rt2 = Arc::new(MemoryRuntime::new());
+    let secrets = Arc::new(MemorySecretsProvider::new());
+    secrets.put(
+        "production/apps/caper",
+        "v1",
+        r#"{"VALKEY_URL":"redis://v1"}"#,
+    );
+
+    let agent1 = make_agent(
+        "node-1",
+        "10.0.1.10",
+        store.clone(),
+        rt1.clone(),
+        secrets.clone(),
+        80,
+    );
+    let agent2 = make_agent(
+        "node-2",
+        "10.0.2.10",
+        store.clone(),
+        rt2.clone(),
+        secrets.clone(),
+        80,
+    );
+    agent1.register_node().await.unwrap();
+    agent2.register_node().await.unwrap();
+
+    // 1. Apply declarative manifest with secrets + cron + blue-green web service.
+    let manifest = ClusterManifest::parse_toml(
+        r#"
+[services.caper-api]
+image = "ecr/caper:v1"
+replicas = 2
+strategy = "rolling"
+port = 3001
+drain_seconds = 0
+spread_across_nodes = true
+
+[[services.caper-api.secrets]]
+env = "VALKEY_URL"
+secret_id = "production/apps/caper"
+json_key = "VALKEY_URL"
+
+[[services.caper-api.routes]]
+host = "caper.chat"
+path = "/api"
+match_type = "prefix"
+
+[services.caper-web]
+image = "ecr/caper-web:v1"
+replicas = 1
+strategy = "blue-green"
+port = 3000
+drain_seconds = 0
+depends_on = ["caper-api"]
+
+[[services.caper-web.routes]]
+host = "caper.chat"
+path = "/"
+match_type = "prefix"
+
+[cron.cleanup]
+schedule = "0 4 * * *"
+timezone = "UTC"
+image = "ecr/caper:v1"
+command = ["--cleanup"]
+"#,
+    )
+    .unwrap();
+
+    for name in manifest.service_deploy_order().unwrap() {
+        store
+            .apply_service(&name, &manifest.services[&name])
+            .await
+            .unwrap();
+    }
+    for (name, job) in &manifest.cron {
+        store.apply_cron_job(name, job).await.unwrap();
+    }
+    // Sync initial secrets digest before initial boot.
+    agent1.sync_secrets_once(None).await.unwrap();
+
+    // Reconcile both nodes so 2 caper-api replicas spread across node-1 and node-2.
+    for _ in 0..3 {
+        agent1.reconcile_once().await.unwrap();
+        agent2.reconcile_once().await.unwrap();
+    }
+
+    let api_live = store.list_instances(Some("caper-api"), true).await.unwrap();
+    assert_eq!(api_live.len(), 2);
+    assert!(api_live.iter().all(|i| i.status == InstanceStatus::Healthy));
+    let nodes_used: std::collections::HashSet<_> =
+        api_live.iter().map(|i| i.node_id.as_str()).collect();
+    assert_eq!(
+        nodes_used.len(),
+        2,
+        "caper-api should spread across both nodes"
+    );
+
+    // Verify Pingora routing table has 2 healthy backends.
+    assert_eq!(
+        agent1
+            .routing_table
+            .load()
+            .backend_count("caper-api", Slot::Blue),
+        2
+    );
+
+    // 2. Rolling deploy v1 -> v2 with STRICT sequential drain-before-SIGTERM!
+    let v1_ids: Vec<String> = api_live.iter().map(|i| i.id.clone()).collect();
+    store
+        .deploy_service_image("caper-api", "ecr/caper:v2", Some(DeployStrategy::Rolling))
+        .await
+        .unwrap();
+
+    // Step 1: Surge first v2 replica + mark healthy -> first v1 enters Draining (NOT stopped yet!).
+    agent1.reconcile_once().await.unwrap();
+    agent2.reconcile_once().await.unwrap();
+    agent1.reconcile_once().await.unwrap();
+    agent2.reconcile_once().await.unwrap();
+
+    let mid = store.list_instances(Some("caper-api"), true).await.unwrap();
+    let draining_inst = mid
+        .iter()
+        .find(|i| i.status == InstanceStatus::Draining && v1_ids.contains(&i.id))
+        .expect("expected an old v1 instance in Draining state before SIGTERM");
+
+    // Sequential drain-before-SIGTERM invariant:
+    // 1) Pingora has ALREADY excluded the draining instance from traffic pools.
+    // 2) Neither node runtime has sent SIGTERM yet while inside the drain window.
+    agent1.refresh_snapshot(true).await.unwrap();
+    assert!(
+        !agent1.routing_table.load().has_instance(&draining_inst.id),
+        "draining instance must be excluded from Pingora routing table immediately"
+    );
+    assert!(
+        !rt1.stopped_order().contains(&draining_inst.id)
+            && !rt2.stopped_order().contains(&draining_inst.id),
+        "SIGTERM must wait until drain window elapses"
+    );
+
+    // Wait past min_drain_propagation_ms so sequential SIGTERM completes, and finish second replica.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    for _ in 0..4 {
+        agent1.reconcile_once().await.unwrap();
+        agent2.reconcile_once().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+    }
+
+    let after_roll = store.list_instances(Some("caper-api"), true).await.unwrap();
+    assert_eq!(after_roll.len(), 2);
+    assert!(
+        after_roll
+            .iter()
+            .all(|i| i.image == "ecr/caper:v2" && i.status == InstanceStatus::Healthy)
+    );
+    let latest_dep = store.list_deployments("caper-api", 1).await.unwrap();
+    assert_eq!(latest_dep[0].status, DeploymentStatus::Succeeded);
+
+    // 3. Automatic rollback when a bad v3 image OOMKills on startup!
+    rt1.mark_image_oom("ecr/caper:v3-oom");
+    rt2.mark_image_oom("ecr/caper:v3-oom");
+    store
+        .deploy_service_image(
+            "caper-api",
+            "ecr/caper:v3-oom",
+            Some(DeployStrategy::Rolling),
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..4 {
+        agent1.reconcile_once().await.unwrap();
+        agent2.reconcile_once().await.unwrap();
+    }
+
+    let svc = store.get_service("caper-api").await.unwrap().unwrap();
+    assert_eq!(svc.image, "ecr/caper:v2", "auto-rollback should restore v2");
+    let deps = store.list_deployments("caper-api", 1).await.unwrap();
+    assert_eq!(deps[0].status, DeploymentStatus::RolledBack);
+    assert_eq!(deps[0].failure_reason.as_deref(), Some("oom_killed"));
+    assert!(
+        deps[0]
+            .failure_log_tail
+            .as_deref()
+            .unwrap_or("")
+            .contains("out of memory")
+    );
+
+    // 4. Direct AWS Secrets Manager sync triggers rolling update with new secret value!
+    secrets.put(
+        "production/apps/caper",
+        "v2",
+        r#"{"VALKEY_URL":"redis://v2-rotated"}"#,
+    );
+    let synced = agent1.sync_secrets_once(Some("caper-api")).await.unwrap();
+    assert_eq!(synced, vec!["caper-api"]);
+    for _ in 0..5 {
+        agent1.reconcile_once().await.unwrap();
+        agent2.reconcile_once().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+    }
+    let running_all: Vec<_> = rt1
+        .running_containers()
+        .into_iter()
+        .chain(rt2.running_containers())
+        .filter(|(_, c)| c.spec.service_name == "caper-api")
+        .collect();
+    assert_eq!(running_all.len(), 2);
+    assert!(
+        running_all
+            .iter()
+            .all(|(_, c)| c.spec.env.get("VALKEY_URL").map(String::as_str)
+                == Some("redis://v2-rotated")),
+        "all caper-api containers should receive rotated secret value"
+    );
+
+    // 5. Blue-green deploy on caper-web -> AwaitingCutover -> promote!
+    store
+        .deploy_service_image(
+            "caper-web",
+            "ecr/caper-web:v2",
+            Some(DeployStrategy::BlueGreen),
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        agent1.reconcile_once().await.unwrap();
+        agent2.reconcile_once().await.unwrap();
+    }
+    let web_dep = store.list_deployments("caper-web", 1).await.unwrap();
+    assert_eq!(web_dep[0].status, DeploymentStatus::AwaitingCutover);
+    // Both blue and green are simultaneously healthy before promotion!
+    assert_eq!(
+        agent1
+            .routing_table
+            .load()
+            .backend_count("caper-web", Slot::Blue),
+        1
+    );
+    assert_eq!(
+        agent1
+            .routing_table
+            .load()
+            .backend_count("caper-web", Slot::Green),
+        1
+    );
+
+    let new_slot = store.promote_blue_green("caper-web").await.unwrap();
+    assert_eq!(new_slot, Slot::Green);
+    for _ in 0..3 {
+        agent1.reconcile_once().await.unwrap();
+        agent2.reconcile_once().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+    }
+    assert_eq!(
+        agent1
+            .routing_table
+            .load()
+            .backend_count("caper-web", Slot::Blue),
+        0
+    );
+    assert_eq!(
+        agent1
+            .routing_table
+            .load()
+            .backend_count("caper-web", Slot::Green),
+        1
+    );
+
+    // 6. At-most-once CronJob execution across both nodes simultaneously!
+    let cron1 = CronRunner::new(
+        "node-1".into(),
+        "10.0.1.10".into(),
+        store.clone(),
+        rt1.clone(),
+        secrets.clone(),
+    );
+    let cron2 = CronRunner::new(
+        "node-2".into(),
+        "10.0.2.10".into(),
+        store.clone(),
+        rt2.clone(),
+        secrets.clone(),
+    );
+    let tick = Utc.with_ymd_and_hms(2026, 6, 1, 4, 0, 10).unwrap();
+    let (r1, r2) = tokio::join!(cron1.tick_at(tick), cron2.tick_at(tick));
+    assert_eq!(
+        r1.unwrap() + r2.unwrap(),
+        1,
+        "exactly one node must win the scheduled cron tick"
+    );
+
+    // 7. Node drain moves workloads from node-1 onto node-2 cleanly!
+    store
+        .set_node_status("node-1", NodeStatus::Draining)
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        agent1.reconcile_once().await.unwrap();
+        agent2.reconcile_once().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+    }
+    let remaining_on_node1: Vec<_> = store
+        .list_instances(None, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.node_id == "node-1")
+        .collect();
+    assert!(
+        remaining_on_node1.is_empty(),
+        "node-1 should be completely drained"
+    );
+}

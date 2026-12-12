@@ -1,0 +1,288 @@
+use arc_swap::ArcSwap;
+use axum::Router;
+use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::http::HeaderMap;
+use axum::routing::get;
+use chrono::Utc;
+use cluster_core::{
+    ClusterSnapshot, Instance, InstanceStatus, MatchType, Node, NodeStatus, Route, Slot,
+};
+use cluster_proxy::{RouteMetrics, RoutingTable, run_pingora_forever};
+use futures_util::{SinkExt, StreamExt};
+use std::net::TcpListener;
+use std::sync::Arc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+async fn spawn_http_backend(label: &'static str) -> u16 {
+    let app = Router::new()
+        .route(
+            "/api/whoami",
+            get(move |headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let media = headers
+                    .get("x-caper-media-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                format!("{label}|auth={auth}|media={media}")
+            }),
+        )
+        .route(
+            "/api/chat/events",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        let _ = socket
+                            .send(Message::Text(format!("gw-echo:{text}").into()))
+                            .await;
+                    }
+                })
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    port
+}
+
+fn build_snapshot(
+    rev: i64,
+    blue_port: u16,
+    blue_status: InstanceStatus,
+    green_port: u16,
+    gw_port: u16,
+    blue_weight: i16,
+    green_weight: i16,
+) -> ClusterSnapshot {
+    let now = Utc::now();
+    ClusterSnapshot {
+        revision: rev,
+        captured_at: now,
+        nodes: vec![Node {
+            id: "node-1".into(),
+            vpc_ip: "127.0.0.1".into(),
+            tailscale_ip: None,
+            admin_port: 9443,
+            az: "us-east-1a".into(),
+            status: NodeStatus::Ready,
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+            agent_version: "0.1.0".into(),
+            last_heartbeat_at: now,
+        }],
+        services: vec![],
+        instances: vec![
+            Instance {
+                id: "api-blue".into(),
+                service_name: "caper-api".into(),
+                node_id: "node-1".into(),
+                slot: Slot::Blue,
+                generation: 1,
+                image: "caper:v1".into(),
+                config_hash: "h1".into(),
+                secrets_digest: "".into(),
+                host_port: Some(i32::from(blue_port)),
+                container_id: Some("c-blue".into()),
+                status: blue_status,
+                exit_reason: None,
+                exit_code: None,
+                log_tail: None,
+                drain_started_at: None,
+                started_at: now,
+                updated_at: now,
+            },
+            Instance {
+                id: "api-green".into(),
+                service_name: "caper-api".into(),
+                node_id: "node-1".into(),
+                slot: Slot::Green,
+                generation: 2,
+                image: "caper:v2".into(),
+                config_hash: "h2".into(),
+                secrets_digest: "".into(),
+                host_port: Some(i32::from(green_port)),
+                container_id: Some("c-green".into()),
+                status: InstanceStatus::Healthy,
+                exit_reason: None,
+                exit_code: None,
+                log_tail: None,
+                drain_started_at: None,
+                started_at: now,
+                updated_at: now,
+            },
+            Instance {
+                id: "gw-1".into(),
+                service_name: "caper-gateway".into(),
+                node_id: "node-1".into(),
+                slot: Slot::Blue,
+                generation: 1,
+                image: "caper:gw".into(),
+                config_hash: "hg".into(),
+                secrets_digest: "".into(),
+                host_port: Some(i32::from(gw_port)),
+                container_id: Some("c-gw".into()),
+                status: InstanceStatus::Healthy,
+                exit_reason: None,
+                exit_code: None,
+                log_tail: None,
+                drain_started_at: None,
+                started_at: now,
+                updated_at: now,
+            },
+        ],
+        routes: vec![
+            Route {
+                id: 1,
+                host: "caper.chat".into(),
+                path: "/api".into(),
+                match_type: MatchType::Prefix,
+                service_name: "caper-api".into(),
+                blue_weight,
+                green_weight,
+                preserve_host: true,
+            },
+            Route {
+                id: 2,
+                host: "caper.chat".into(),
+                path: "/api/chat/events".into(),
+                match_type: MatchType::Exact,
+                service_name: "caper-gateway".into(),
+                blue_weight: 100,
+                green_weight: 0,
+                preserve_host: true,
+            },
+        ],
+    }
+}
+
+#[tokio::test]
+async fn pingora_routes_headers_websockets_preview_and_atomic_blue_green_flip() {
+    let blue_port = spawn_http_backend("blue-v1").await;
+    let green_port = spawn_http_backend("green-v2").await;
+    let gw_port = spawn_http_backend("gateway").await;
+    let proxy_port = free_port();
+
+    let initial = build_snapshot(
+        1,
+        blue_port,
+        InstanceStatus::Healthy,
+        green_port,
+        gw_port,
+        100,
+        0,
+    );
+    let table = Arc::new(ArcSwap::from_pointee(RoutingTable::from_snapshot(
+        &initial, "node-1",
+    )));
+    let metrics = RouteMetrics::new();
+
+    {
+        let table = table.clone();
+        let metrics = metrics.clone();
+        std::thread::spawn(move || {
+            let _ = run_pingora_forever(
+                vec![format!("127.0.0.1:{proxy_port}")],
+                "node-1".into(),
+                table,
+                metrics,
+            );
+        });
+    }
+
+    // Wait for Pingora listener to bind.
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{proxy_port}/api/whoami");
+    let mut ready = false;
+    for _ in 0..40 {
+        if let Ok(resp) = client
+            .get(&url)
+            .header("Host", "caper.chat")
+            .header("Authorization", "Bearer tok-123")
+            .header("X-Caper-Media-Token", "media-xyz")
+            .send()
+            .await
+            && resp.status().is_success()
+        {
+            assert_eq!(
+                resp.headers()
+                    .get("x-served-by")
+                    .and_then(|v| v.to_str().ok()),
+                Some("node-1/api-blue")
+            );
+            let body = resp.text().await.unwrap();
+            assert_eq!(body, "blue-v1|auth=Bearer tok-123|media=media-xyz");
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(ready, "Pingora proxy did not become ready in time");
+
+    // Preview green slot using X-Cluster-Slot header BEFORE cutover.
+    let preview = client
+        .get(&url)
+        .header("Host", "caper.chat")
+        .header("X-Cluster-Slot", "green")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preview.text().await.unwrap(), "green-v2|auth=|media=");
+
+    // Exact path /api/chat/events upgrades WebSocket through Pingora to caper-gateway!
+    let mut ws_req = format!("ws://127.0.0.1:{proxy_port}/api/chat/events")
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert("Host", "caper.chat".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        "hello-caper".into(),
+    ))
+    .await
+    .unwrap();
+    let reply = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    assert_eq!(reply.as_str(), "gw-echo:hello-caper");
+
+    // Atomic blue-green flip + mark blue Draining via ArcSwap (zero downtime!).
+    let flipped = build_snapshot(
+        2,
+        blue_port,
+        InstanceStatus::Draining,
+        green_port,
+        gw_port,
+        0,
+        100,
+    );
+    table.store(Arc::new(RoutingTable::from_snapshot(&flipped, "node-1")));
+
+    for _ in 0..5 {
+        let resp = client
+            .get(&url)
+            .header("Host", "caper.chat")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("x-served-by")
+                .and_then(|v| v.to_str().ok()),
+            Some("node-1/api-green")
+        );
+        assert_eq!(resp.text().await.unwrap(), "green-v2|auth=|media=");
+    }
+
+    // Metrics recorded per route.
+    let snap = metrics.snapshot();
+    assert!(snap.get("caper.chat/api").map(|s| s.requests).unwrap_or(0) >= 6);
+}

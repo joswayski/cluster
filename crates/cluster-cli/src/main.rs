@@ -1,0 +1,1113 @@
+use anyhow::{Context, anyhow};
+use chrono::Utc;
+use clap::{Parser, Subcommand};
+use cluster_agent::iam::LocalIamBroker;
+use cluster_agent::reconciler::AgentConfig;
+use cluster_agent::secrets::{AwsSecretsProvider, MemorySecretsProvider, SecretProvider};
+use cluster_agent::{DaemonOptions, run_daemon};
+use cluster_core::{
+    ClusterManifest, DeployStrategy, DeploymentStatus, InstanceStatus, NodeStatus, Slot, Store,
+};
+use cluster_runtime::{BollardRuntime, ContainerRuntime, MemoryRuntime};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(
+    name = "cluster",
+    version,
+    about = "Lean Rust container orchestrator and Pingora edge proxy backed by Postgres"
+)]
+struct Cli {
+    /// Postgres connection URL (e.g. PlanetScale Postgres)
+    #[arg(long, env = "DATABASE_URL", global = true)]
+    database_url: Option<String>,
+
+    /// Optional bearer token for node admin API calls (logs, exec, secrets sync)
+    #[arg(long, env = "CLUSTER_ADMIN_TOKEN", global = true)]
+    admin_token: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Parser)]
+struct JoinArgs {
+    #[arg(long, env = "CLUSTER_NODE_ID")]
+    node_id: String,
+    #[arg(long, env = "CLUSTER_VPC_IP", default_value = "127.0.0.1")]
+    vpc_ip: String,
+    #[arg(long, env = "CLUSTER_TAILSCALE_IP")]
+    tailscale_ip: Option<String>,
+    #[arg(long, env = "CLUSTER_AZ", default_value = "local")]
+    az: String,
+    /// Pingora proxy listen addresses (e.g. 127.0.0.1:8080 for cloudflared)
+    #[arg(long = "proxy-bind", default_values_t = vec!["127.0.0.1:8080".to_string()])]
+    proxy_binds: Vec<String>,
+    #[arg(long, default_value = "0.0.0.0:9443")]
+    admin_bind: String,
+    #[arg(long, default_value_t = 9443)]
+    admin_port: i32,
+    #[arg(long, default_value_t = 9444)]
+    iam_broker_port: i32,
+    #[arg(long)]
+    socket: Option<String>,
+    #[arg(long, default_value = "/var/lib/cluster/snapshot.json")]
+    cache_path: String,
+    #[arg(long, default_value = "/var/tmp/cluster-scratch")]
+    scratch_root: String,
+    #[arg(long, env = "AXIOM_TOKEN")]
+    axiom_token: Option<String>,
+    #[arg(long, env = "AXIOM_DATASET")]
+    axiom_dataset: Option<String>,
+    /// Use in-memory mock runtime & secrets (for local dry runs without Podman/AWS)
+    #[arg(long)]
+    dev_memory: bool,
+    /// Print a systemd unit file for this node instead of starting immediately
+    #[arg(long)]
+    print_systemd: bool,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize database schema and print node join instructions
+    Init,
+
+    /// Join this machine as a cluster node and run the agent + Pingora proxy
+    Join(Box<JoinArgs>),
+
+    /// Overview of cluster nodes, services, slots, and health
+    Status,
+
+    /// List all registered nodes and their heartbeats
+    Nodes,
+
+    /// Apply a declarative cluster.toml manifest in depends_on order
+    Apply {
+        file: PathBuf,
+        #[arg(long)]
+        wait: bool,
+    },
+
+    /// Deploy a new image for a service
+    Deploy {
+        service: String,
+        #[arg(long)]
+        image: String,
+        #[arg(long, value_parser = parse_strategy)]
+        strategy: Option<DeployStrategy>,
+        #[arg(long)]
+        wait: bool,
+    },
+
+    /// Inspect rollout progress, adjust canary weight, or promote blue-green cutover
+    Rollout {
+        service: String,
+        /// Atomically promote the inactive blue/green slot to 100% traffic
+        #[arg(long)]
+        promote: bool,
+        /// Set green traffic percentage (0..=100) for canary testing
+        #[arg(long)]
+        weight_green: Option<i16>,
+    },
+
+    /// Roll back a service to its previous healthy image
+    Rollback { service: String },
+
+    /// Trigger a zero-downtime rolling restart of a service
+    Restart { service: String },
+
+    /// Scale a service to a specific replica count
+    Scale { service: String, replicas: i32 },
+
+    /// Fetch or stream logs for a service instance
+    Logs {
+        service: String,
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(short, long)]
+        follow: bool,
+        #[arg(long, default_value_t = 100)]
+        tail: usize,
+    },
+
+    /// Open an interactive command session inside a running service instance
+    Exec {
+        service: String,
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(last = true, default_values_t = vec!["/bin/sh".to_string()])]
+        cmd: Vec<String>,
+    },
+
+    /// Detailed view of a service, its config hash, instances, failure logs, routes, and deploys
+    Inspect { service: String },
+
+    /// Show persistent cluster audit and lifecycle events
+    Events {
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: i64,
+    },
+
+    /// Manage AWS Secrets Manager synchronization
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsAction,
+    },
+
+    /// Manage scheduled CronJobs
+    Cron {
+        #[command(subcommand)]
+        action: CronAction,
+    },
+
+    /// Gracefully shift workloads off a node before maintenance or replacement
+    Drain { node: String },
+
+    /// Remove a drained or offline node from the cluster
+    Remove { node: String },
+
+    /// Upgrade the local cluster binary safely
+    Upgrade {
+        /// Path to the newly compiled `cluster` binary to install
+        #[arg(long)]
+        binary: Option<PathBuf>,
+        /// Target path to replace (defaults to current executable)
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Restart systemd unit `cluster-agent.service` after replacing binary
+        #[arg(long)]
+        restart_service: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretsAction {
+    /// Immediately check AWS Secrets Manager VersionIds and roll changed services
+    Sync { service: Option<String> },
+    /// Show current secrets digest per service
+    Status,
+}
+
+#[derive(Subcommand)]
+enum CronAction {
+    List,
+    Run {
+        name: String,
+    },
+    Suspend {
+        name: String,
+    },
+    Resume {
+        name: String,
+    },
+    History {
+        name: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+}
+
+fn parse_strategy(s: &str) -> Result<DeployStrategy, String> {
+    DeployStrategy::parse(s).ok_or_else(|| "expected 'rolling' or 'blue-green'".to_string())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Upgrade {
+            binary,
+            target,
+            restart_service,
+        } => {
+            cmd_upgrade(binary, target, restart_service)?;
+            return Ok(());
+        }
+        Commands::Join(args) => {
+            let JoinArgs {
+                node_id,
+                vpc_ip,
+                tailscale_ip,
+                az,
+                proxy_binds,
+                admin_bind,
+                admin_port,
+                iam_broker_port,
+                socket,
+                cache_path,
+                scratch_root,
+                axiom_token,
+                axiom_dataset,
+                dev_memory,
+                print_systemd,
+            } = *args;
+            if print_systemd {
+                print_systemd_unit(
+                    &node_id,
+                    &vpc_ip,
+                    tailscale_ip.as_deref(),
+                    &az,
+                    &proxy_binds,
+                );
+                return Ok(());
+            }
+            let db_url = require_db_url(cli.database_url)?;
+            let store = Store::connect(&db_url).await?;
+            store.migrate().await?;
+
+            let (runtime, secrets, iam): (
+                Arc<dyn ContainerRuntime>,
+                Arc<dyn SecretProvider>,
+                LocalIamBroker,
+            ) = if dev_memory {
+                (
+                    Arc::new(MemoryRuntime::new()),
+                    Arc::new(MemorySecretsProvider::new()),
+                    LocalIamBroker::new(None),
+                )
+            } else {
+                let rt = match socket {
+                    Some(p) => BollardRuntime::connect_socket(&p)?,
+                    None => BollardRuntime::connect_default()?,
+                };
+                (
+                    Arc::new(rt),
+                    Arc::new(AwsSecretsProvider::from_env().await),
+                    LocalIamBroker::from_env().await,
+                )
+            };
+
+            let opts = DaemonOptions {
+                agent_config: AgentConfig {
+                    node_id,
+                    vpc_ip,
+                    tailscale_ip,
+                    admin_port,
+                    iam_broker_port,
+                    az,
+                    scratch_root,
+                    cache_path,
+                    skip_http_health_probe: dev_memory,
+                    ..Default::default()
+                },
+                proxy_binds,
+                admin_bind,
+                admin_token: cli.admin_token,
+                axiom_token,
+                axiom_dataset,
+            };
+            run_daemon(opts, store, runtime, secrets, iam).await?;
+            return Ok(());
+        }
+        other => {
+            let db_url = require_db_url(cli.database_url)?;
+            let store = Store::connect(&db_url).await?;
+            dispatch_db_command(other, &store, cli.admin_token.as_deref()).await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn require_db_url(url: Option<String>) -> anyhow::Result<String> {
+    url.ok_or_else(|| anyhow!("DATABASE_URL (or --database-url) is required"))
+}
+
+async fn dispatch_db_command(
+    cmd: Commands,
+    store: &Store,
+    admin_token: Option<&str>,
+) -> anyhow::Result<()> {
+    match cmd {
+        Commands::Init => {
+            store.migrate().await?;
+            let rev = store.get_revision().await?;
+            println!("Initialized cluster database (revision {rev}).");
+            println!("\nJoin any server (works with 1, 2, or N nodes):");
+            println!(
+                "  DATABASE_URL=\"$DATABASE_URL\" cluster join --node-id ec2-1a --vpc-ip 10.0.1.10 --az us-east-1a"
+            );
+        }
+        Commands::Status => {
+            let snap = store.load_snapshot().await?;
+            let leader = store.lease_holder("leader").await?;
+            let ready_nodes = snap
+                .nodes
+                .iter()
+                .filter(|n| n.status == NodeStatus::Ready)
+                .count();
+            println!(
+                "Cluster revision: {} | Nodes: {}/{} ready | Leader: {}",
+                snap.revision,
+                ready_nodes,
+                snap.nodes.len(),
+                leader.as_deref().unwrap_or("(none)")
+            );
+            println!(
+                "\n{:<22} {:<8} {:<10} {:<10} {:<14} IMAGE",
+                "SERVICE", "READY", "SLOT", "STRATEGY", "SECRETS"
+            );
+            for svc in &snap.services {
+                let healthy = snap
+                    .instances
+                    .iter()
+                    .filter(|i| {
+                        i.service_name == svc.name
+                            && i.slot == svc.active_slot
+                            && i.status == InstanceStatus::Healthy
+                    })
+                    .count();
+                let sec = if svc.secrets_digest.is_empty() {
+                    "-"
+                } else {
+                    &svc.secrets_digest[..svc.secrets_digest.len().min(10)]
+                };
+                println!(
+                    "{:<22} {}/{:<6} {:<10} {:<10} {:<14} {}",
+                    svc.name,
+                    healthy,
+                    svc.replicas,
+                    svc.active_slot.as_str(),
+                    svc.strategy.as_str(),
+                    sec,
+                    svc.image
+                );
+            }
+        }
+        Commands::Nodes => {
+            let nodes = store.list_nodes().await?;
+            let instances = store.list_instances(None, true).await?;
+            let leader = store.lease_holder("leader").await?;
+            println!(
+                "{:<24} {:<10} {:<14} {:<15} {:<15} {:<9} HEARTBEAT",
+                "NODE", "STATUS", "AZ", "VPC IP", "TAILSCALE", "INSTANCES"
+            );
+            for n in nodes {
+                let count = instances.iter().filter(|i| i.node_id == n.id).count();
+                let age = (Utc::now() - n.last_heartbeat_at).num_seconds();
+                let label = if leader.as_deref() == Some(n.id.as_str()) {
+                    format!("{} *", n.id)
+                } else {
+                    n.id.clone()
+                };
+                println!(
+                    "{:<24} {:<10} {:<14} {:<15} {:<15} {:<9} {}s ago",
+                    label,
+                    n.status.as_str(),
+                    n.az,
+                    n.vpc_ip,
+                    n.tailscale_ip.as_deref().unwrap_or("-"),
+                    count,
+                    age
+                );
+            }
+        }
+        Commands::Apply { file, wait } => {
+            let content = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading manifest {}", file.display()))?;
+            let manifest = ClusterManifest::parse_toml(&content)?;
+            let order = manifest.service_deploy_order()?;
+            for name in &order {
+                let spec = &manifest.services[name];
+                let (svc, changed) = store.apply_service(name, spec).await?;
+                println!(
+                    "{:<22} gen={} {}",
+                    svc.name,
+                    svc.desired_generation,
+                    if changed {
+                        "updated (deploy queued)"
+                    } else {
+                        "unchanged"
+                    }
+                );
+                if wait && changed {
+                    wait_for_service_rollout(store, name).await?;
+                }
+            }
+            for (name, job) in &manifest.cron {
+                store.apply_cron_job(name, job).await?;
+                println!(
+                    "cron/{:<17} schedule=\"{}\" tz={}",
+                    name, job.schedule, job.timezone
+                );
+            }
+        }
+        Commands::Deploy {
+            service,
+            image,
+            strategy,
+            wait,
+        } => {
+            let dep = store
+                .deploy_service_image(&service, &image, strategy)
+                .await?;
+            store
+                .record_event(
+                    "deploy.started",
+                    Some(&service),
+                    None,
+                    None,
+                    &format!(
+                        "Started {} deployment #{} to {}",
+                        dep.strategy.as_str(),
+                        dep.id,
+                        dep.to_image
+                    ),
+                    json!({ "deployment_id": dep.id, "strategy": dep.strategy.as_str() }),
+                )
+                .await?;
+            println!(
+                "Started {} deployment #{} for '{}' -> {} (slot {})",
+                dep.strategy.as_str(),
+                dep.id,
+                service,
+                dep.to_image,
+                dep.target_slot.as_str()
+            );
+            if wait {
+                wait_for_service_rollout(store, &service).await?;
+            }
+        }
+        Commands::Rollout {
+            service,
+            promote,
+            weight_green,
+        } => {
+            if promote {
+                let slot = store.promote_blue_green(&service).await?;
+                store
+                    .record_event(
+                        "deploy.promoted",
+                        Some(&service),
+                        None,
+                        None,
+                        &format!("Promoted slot '{}' to 100% traffic", slot.as_str()),
+                        json!({ "active_slot": slot.as_str() }),
+                    )
+                    .await?;
+                println!(
+                    "Promoted '{service}' -> active slot is now '{}'.",
+                    slot.as_str()
+                );
+                return Ok(());
+            }
+            if let Some(green) = weight_green {
+                if !(0..=100).contains(&green) {
+                    return Err(anyhow!("weight_green must be between 0 and 100"));
+                }
+                let blue = 100 - green;
+                store.set_route_weights(&service, blue, green).await?;
+                println!("Updated '{service}' traffic split: blue={blue}%, green={green}%.");
+                return Ok(());
+            }
+            let deps = store.list_deployments(&service, 5).await?;
+            println!(
+                "{:<6} {:<18} {:<11} {:<8} IMAGE",
+                "ID", "STATUS", "STRATEGY", "SLOT"
+            );
+            for d in deps {
+                println!(
+                    "{:<6} {:<18} {:<11} {:<8} {}",
+                    d.id,
+                    d.status.as_str(),
+                    d.strategy.as_str(),
+                    d.target_slot.as_str(),
+                    d.to_image
+                );
+                if let Some(reason) = d.failure_reason {
+                    println!("       reason: {reason}");
+                }
+                if let Some(tail) = d.failure_log_tail {
+                    println!("       logs:\n{}", indent(&tail, "         "));
+                }
+            }
+        }
+        Commands::Rollback { service } => {
+            let prev = store
+                .rollback_service(&service, Some("manual_rollback"), None)
+                .await?;
+            store
+                .record_event(
+                    "deploy.rollback",
+                    Some(&service),
+                    None,
+                    None,
+                    &format!("Manual rollback to {prev}"),
+                    json!({ "image": prev }),
+                )
+                .await?;
+            println!("Rolled back '{service}' to {prev}.");
+        }
+        Commands::Restart { service } => {
+            let next_gen = store.restart_service(&service).await?;
+            store
+                .record_event(
+                    "service.restarted",
+                    Some(&service),
+                    None,
+                    None,
+                    &format!("Triggered rolling restart (generation {next_gen})"),
+                    json!({ "generation": next_gen }),
+                )
+                .await?;
+            println!(
+                "Triggered zero-downtime rolling restart for '{service}' (generation {next_gen})."
+            );
+        }
+        Commands::Scale { service, replicas } => {
+            store.scale_service(&service, replicas).await?;
+            store
+                .record_event(
+                    "service.scaled",
+                    Some(&service),
+                    None,
+                    None,
+                    &format!("Scaled replicas to {replicas}"),
+                    json!({ "replicas": replicas }),
+                )
+                .await?;
+            println!("Scaled '{service}' to {replicas} replica(s).");
+        }
+        Commands::Logs {
+            service,
+            instance,
+            follow,
+            tail,
+        } => {
+            let (inst, node) =
+                resolve_target_instance(store, &service, instance.as_deref(), false).await?;
+            let url = format!(
+                "{}/v1/instances/{}/logs?tail={}&follow={}",
+                node.admin_base_url(),
+                inst.id,
+                tail,
+                follow
+            );
+            let client = reqwest::Client::new();
+            let mut req = client.get(&url);
+            if let Some(tok) = admin_token {
+                req = req.bearer_auth(tok);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let mut stream = resp.bytes_stream();
+                    let mut stdout = tokio::io::stdout();
+                    while let Some(chunk) = stream.next().await {
+                        let bytes = chunk?;
+                        stdout.write_all(&bytes).await?;
+                        stdout.flush().await?;
+                    }
+                }
+                _ => {
+                    if let Some(saved) = inst.log_tail {
+                        print!("{saved}");
+                    } else {
+                        return Err(anyhow!(
+                            "could not stream logs from {} and no saved log_tail exists",
+                            node.admin_base_url()
+                        ));
+                    }
+                }
+            }
+        }
+        Commands::Exec {
+            service,
+            instance,
+            cmd,
+        } => {
+            let (inst, node) =
+                resolve_target_instance(store, &service, instance.as_deref(), true).await?;
+            let host = node.tailscale_ip.as_deref().unwrap_or(&node.vpc_ip);
+            let cmd_json = serde_json::to_string(&cmd)?;
+            let encoded = urlencoding_minimal(&cmd_json);
+            let ws_url = format!(
+                "ws://{}:{}/v1/instances/{}/exec?cmd={}&tty=true",
+                host, node.admin_port, inst.id, encoded
+            );
+            let mut req = ws_url.into_client_request()?;
+            if let Some(tok) = admin_token {
+                req.headers_mut()
+                    .insert("Authorization", format!("Bearer {tok}").parse()?);
+            }
+            let (ws, _) = tokio_tungstenite::connect_async(req)
+                .await
+                .with_context(|| {
+                    format!("connecting exec websocket to {host}:{}", node.admin_port)
+                })?;
+            let (mut ws_tx, mut ws_rx) = ws.split();
+
+            let read_task = tokio::spawn(async move {
+                let mut stdout = tokio::io::stdout();
+                while let Some(Ok(msg)) = ws_rx.next().await {
+                    match msg {
+                        Message::Binary(b) => {
+                            let _ = stdout.write_all(&b).await;
+                            let _ = stdout.flush().await;
+                        }
+                        Message::Text(t) => {
+                            let _ = stdout.write_all(t.as_bytes()).await;
+                            let _ = stdout.flush().await;
+                        }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            });
+
+            let write_task = tokio::spawn(async move {
+                let mut stdin = tokio::io::stdin();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stdin.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if ws_tx
+                                .send(Message::Binary(buf[..n].to_vec().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            tokio::select! {
+                _ = read_task => {},
+                _ = write_task => {},
+            }
+        }
+        Commands::Inspect { service } => {
+            let svc = store
+                .get_service(&service)
+                .await?
+                .ok_or_else(|| anyhow!("service '{service}' not found"))?;
+            let instances = store.list_instances(Some(&service), false).await?;
+            let routes: Vec<_> = store
+                .list_routes()
+                .await?
+                .into_iter()
+                .filter(|r| r.service_name == service)
+                .collect();
+            let deps = store.list_deployments(&service, 5).await?;
+
+            println!("Service:       {}", svc.name);
+            println!("Image:         {}", svc.image);
+            println!(
+                "Previous:      {}",
+                svc.previous_image.as_deref().unwrap_or("-")
+            );
+            println!(
+                "Replicas:      {} (spread={})",
+                svc.replicas, svc.spread_across_nodes
+            );
+            println!(
+                "Strategy:      {} (active slot: {})",
+                svc.strategy.as_str(),
+                svc.active_slot.as_str()
+            );
+            println!("Generation:    {}", svc.desired_generation);
+            println!("Config hash:   {}", svc.config_hash);
+            println!(
+                "Secrets hash:  {}",
+                if svc.secrets_digest.is_empty() {
+                    "-"
+                } else {
+                    &svc.secrets_digest
+                }
+            );
+            println!(
+                "Resources:     {} MiB RAM, cpu_weight={}, scratch={:?} MiB",
+                svc.memory_mb, svc.cpu_weight, svc.scratch_mb
+            );
+            println!(
+                "IAM role:      {}",
+                svc.iam_role_arn.as_deref().unwrap_or("-")
+            );
+            println!("Depends on:    {:?}", svc.depends_on);
+
+            if !routes.is_empty() {
+                println!("\nRoutes:");
+                for r in routes {
+                    println!(
+                        "  {} {} ({}) -> blue:{}% green:{}%",
+                        r.host,
+                        r.path,
+                        r.match_type.as_str(),
+                        r.blue_weight,
+                        r.green_weight
+                    );
+                }
+            }
+
+            println!("\nInstances (live + recent):");
+            for i in instances.into_iter().take(12) {
+                println!(
+                    "  {}  node={:<16} slot={:<5} gen={:<3} status={:<9} port={:<6} reason={}",
+                    &i.id[..8.min(i.id.len())],
+                    i.node_id,
+                    i.slot.as_str(),
+                    i.generation,
+                    i.status.as_str(),
+                    i.host_port
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    i.exit_reason.as_deref().unwrap_or("-")
+                );
+                if let Some(tail) = i.log_tail
+                    && !tail.trim().is_empty()
+                {
+                    println!("{}", indent(&tail, "    | "));
+                }
+            }
+
+            if !deps.is_empty() {
+                println!("\nRecent deployments:");
+                for d in deps {
+                    println!(
+                        "  #{} {} {} -> {} (slot {})",
+                        d.id,
+                        d.status.as_str(),
+                        d.strategy.as_str(),
+                        d.to_image,
+                        d.target_slot.as_str()
+                    );
+                }
+            }
+        }
+        Commands::Events { service, limit } => {
+            let events = store.list_events(service.as_deref(), limit).await?;
+            for e in events {
+                println!(
+                    "{}  {:<22} {:<16} {}",
+                    e.created_at.format("%Y-%m-%d %H:%M:%S"),
+                    e.kind,
+                    e.service_name.as_deref().unwrap_or("-"),
+                    e.message
+                );
+            }
+        }
+        Commands::Secrets { action } => match action {
+            SecretsAction::Status => {
+                for svc in store.list_services().await? {
+                    println!(
+                        "{:<22} refs={:<3} digest={}",
+                        svc.name,
+                        svc.secret_refs.len(),
+                        if svc.secrets_digest.is_empty() {
+                            "-"
+                        } else {
+                            &svc.secrets_digest
+                        }
+                    );
+                }
+            }
+            SecretsAction::Sync { service } => {
+                let nodes = store.list_nodes().await?;
+                let leader_id = store.lease_holder("leader").await?;
+                let target = nodes
+                    .iter()
+                    .find(|n| leader_id.as_deref() == Some(n.id.as_str()))
+                    .or_else(|| nodes.iter().find(|n| n.status == NodeStatus::Ready))
+                    .ok_or_else(|| anyhow!("no ready node available to sync secrets"))?;
+                let mut url = format!("{}/v1/secrets/sync", target.admin_base_url());
+                if let Some(s) = &service {
+                    url.push_str(&format!("?service={s}"));
+                }
+                let client = reqwest::Client::new();
+                let mut req = client.post(&url);
+                if let Some(tok) = admin_token {
+                    req = req.bearer_auth(tok);
+                }
+                let resp = req.send().await?.error_for_status()?;
+                let body: serde_json::Value = resp.json().await?;
+                println!("Secrets sync result: {body}");
+            }
+        },
+        Commands::Cron { action } => match action {
+            CronAction::List => {
+                let jobs = store.list_cron_jobs().await?;
+                println!(
+                    "{:<22} {:<16} {:<18} {:<10} {:<10} LAST SCHEDULED",
+                    "JOB", "SCHEDULE", "TIMEZONE", "POLICY", "SUSPENDED"
+                );
+                for j in jobs {
+                    println!(
+                        "{:<22} {:<16} {:<18} {:<10} {:<10} {}",
+                        j.name,
+                        j.schedule,
+                        j.timezone,
+                        j.concurrency_policy.as_str(),
+                        j.suspended,
+                        j.last_scheduled_at
+                            .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+                            .unwrap_or_else(|| "-".into())
+                    );
+                }
+            }
+            CronAction::Run { name } => {
+                let nodes = store.list_nodes().await?;
+                let target = nodes
+                    .iter()
+                    .find(|n| n.status == NodeStatus::Ready)
+                    .ok_or_else(|| anyhow!("no ready node available"))?;
+                let url = format!("{}/v1/cron/{name}/run", target.admin_base_url());
+                let client = reqwest::Client::new();
+                let mut req = client.post(&url);
+                if let Some(tok) = admin_token {
+                    req = req.bearer_auth(tok);
+                }
+                let resp = req.send().await?.error_for_status()?;
+                println!("{}", resp.text().await?);
+            }
+            CronAction::Suspend { name } => {
+                if !store.set_cron_suspended(&name, true).await? {
+                    return Err(anyhow!("cron job '{name}' not found"));
+                }
+                println!("Suspended cron job '{name}'.");
+            }
+            CronAction::Resume { name } => {
+                if !store.set_cron_suspended(&name, false).await? {
+                    return Err(anyhow!("cron job '{name}' not found"));
+                }
+                println!("Resumed cron job '{name}'.");
+            }
+            CronAction::History { name, limit } => {
+                let runs = store.list_cron_runs(name.as_deref(), limit).await?;
+                println!(
+                    "{:<6} {:<20} {:<12} {:<14} {:<6} SCHEDULED",
+                    "RUN", "JOB", "STATUS", "NODE", "EXIT"
+                );
+                for r in runs {
+                    println!(
+                        "{:<6} {:<20} {:<12} {:<14} {:<6} {}",
+                        r.id,
+                        r.cron_job_name,
+                        r.status.as_str(),
+                        r.node_id,
+                        r.exit_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        r.scheduled_at.format("%Y-%m-%d %H:%M UTC")
+                    );
+                }
+            }
+        },
+        Commands::Drain { node } => {
+            if !store.set_node_status(&node, NodeStatus::Draining).await? {
+                return Err(anyhow!("node '{node}' not found"));
+            }
+            store
+                .record_event(
+                    "node.draining",
+                    None,
+                    Some(&node),
+                    None,
+                    "Node marked draining; leader will shift replicas to healthy peers before SIGTERM",
+                    json!({}),
+                )
+                .await?;
+            println!(
+                "Marked '{node}' as draining. Workloads will shift to ready peers before stopping."
+            );
+        }
+        Commands::Remove { node } => {
+            store.remove_node(&node).await?;
+            store
+                .record_event(
+                    "node.removed",
+                    None,
+                    Some(&node),
+                    None,
+                    "Node removed",
+                    json!({}),
+                )
+                .await?;
+            println!("Removed node '{node}'.");
+        }
+        Commands::Join(_) | Commands::Upgrade { .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+async fn resolve_target_instance(
+    store: &Store,
+    service: &str,
+    instance_prefix: Option<&str>,
+    live_only: bool,
+) -> anyhow::Result<(cluster_core::Instance, cluster_core::Node)> {
+    let instances = store.list_instances(Some(service), live_only).await?;
+    let inst = match instance_prefix {
+        Some(prefix) => instances
+            .into_iter()
+            .find(|i| i.id.starts_with(prefix))
+            .ok_or_else(|| anyhow!("no instance matching '{prefix}' for service '{service}'"))?,
+        None => instances
+            .into_iter()
+            .find(|i| i.status == InstanceStatus::Healthy)
+            .ok_or_else(|| anyhow!("no healthy instance found for service '{service}'"))?,
+    };
+    let nodes = store.list_nodes().await?;
+    let node = nodes
+        .into_iter()
+        .find(|n| n.id == inst.node_id)
+        .ok_or_else(|| {
+            anyhow!(
+                "node '{}' for instance '{}' not found",
+                inst.node_id,
+                inst.id
+            )
+        })?;
+    Ok((inst, node))
+}
+
+async fn wait_for_service_rollout(store: &Store, service: &str) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    loop {
+        if let Some(dep) = store.list_deployments(service, 1).await?.into_iter().next() {
+            match dep.status {
+                DeploymentStatus::Succeeded => {
+                    println!("  {service}: deployment #{} succeeded", dep.id);
+                    return Ok(());
+                }
+                DeploymentStatus::AwaitingCutover => {
+                    println!(
+                        "  {service}: slot '{}' healthy and awaiting cutover (`cluster rollout {service} --promote`)",
+                        dep.target_slot.as_str()
+                    );
+                    return Ok(());
+                }
+                DeploymentStatus::RolledBack | DeploymentStatus::Failed => {
+                    let reason = dep.failure_reason.unwrap_or_else(|| "unknown".into());
+                    let logs = dep.failure_log_tail.unwrap_or_default();
+                    return Err(anyhow!(
+                        "{service}: deployment #{} {} ({reason})\n{logs}",
+                        dep.id,
+                        dep.status.as_str()
+                    ));
+                }
+                DeploymentStatus::InProgress => {}
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(anyhow!("timed out waiting for '{service}' rollout"));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+fn cmd_upgrade(
+    binary: Option<PathBuf>,
+    target: Option<PathBuf>,
+    restart_service: bool,
+) -> anyhow::Result<()> {
+    let Some(src) = binary else {
+        println!(
+            "Current cluster CLI/agent version: {}",
+            env!("CARGO_PKG_VERSION")
+        );
+        println!("To upgrade this node atomically:");
+        println!("  cluster upgrade --binary /tmp/cluster-linux-arm64 --restart-service");
+        return Ok(());
+    };
+    let dest = match target {
+        Some(t) => t,
+        None => std::env::current_exe().context("locating current binary")?,
+    };
+    let tmp = dest.with_extension("upgrade.tmp");
+    std::fs::copy(&src, &tmp)
+        .with_context(|| format!("copying {} to {}", src.display(), tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, &dest)
+        .with_context(|| format!("atomically replacing {}", dest.display()))?;
+    println!("Replaced {} with {}.", dest.display(), src.display());
+    if restart_service {
+        let status = std::process::Command::new("systemctl")
+            .args(["restart", "cluster-agent.service"])
+            .status()
+            .context("restarting cluster-agent.service")?;
+        if !status.success() {
+            return Err(anyhow!("systemctl restart cluster-agent.service failed"));
+        }
+        println!("Restarted cluster-agent.service.");
+    }
+    Ok(())
+}
+
+fn print_systemd_unit(
+    node_id: &str,
+    vpc_ip: &str,
+    tailscale_ip: Option<&str>,
+    az: &str,
+    proxy_binds: &[String],
+) {
+    let binds: String = proxy_binds
+        .iter()
+        .map(|b| format!("--proxy-bind {b}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ts_flag = tailscale_ip
+        .map(|ip| format!(" --tailscale-ip {ip}"))
+        .unwrap_or_default();
+    println!(
+        r#"[Unit]
+Description=cluster node agent and Pingora edge proxy
+After=network-online.target podman.socket
+Wants=network-online.target podman.socket
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/cluster/agent.env
+ExecStart=/usr/local/bin/cluster join --node-id {node_id} --vpc-ip {vpc_ip}{ts_flag} --az {az} {binds}
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target"#
+    );
+}
+
+fn indent(s: &str, prefix: &str) -> String {
+    s.lines()
+        .map(|l| format!("{prefix}{l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn urlencoding_minimal(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn _slot_used(_: Slot) {}

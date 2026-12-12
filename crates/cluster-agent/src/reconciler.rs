@@ -1,0 +1,868 @@
+use crate::iam::LocalIamBroker;
+use crate::secrets::SecretProvider;
+use arc_swap::ArcSwap;
+use chrono::{Duration, Utc};
+use cluster_core::{
+    ClusterSnapshot, DeployStrategy, DeploymentStatus, Instance, InstanceStatus,
+    LocalSnapshotCache, Node, NodeStatus, Service, Store,
+};
+use cluster_proxy::RoutingTable;
+use cluster_runtime::{ContainerRuntime, ContainerSpec};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tracing::{error, info, warn};
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub node_id: String,
+    pub vpc_ip: String,
+    pub tailscale_ip: Option<String>,
+    pub admin_port: i32,
+    pub iam_broker_port: i32,
+    pub az: String,
+    pub cpu_millicores: i32,
+    pub memory_mb: i32,
+    pub scratch_root: String,
+    pub cache_path: String,
+    pub health_http_timeout_ms: u64,
+    /// Minimum time an instance remains in `draining` before SIGTERM so all
+    /// Pingora proxies observe the revision and stop sending new traffic.
+    pub min_drain_propagation_ms: i64,
+    pub skip_http_health_probe: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            node_id: "node-1".to_string(),
+            vpc_ip: "127.0.0.1".to_string(),
+            tailscale_ip: None,
+            admin_port: 9443,
+            iam_broker_port: 9444,
+            az: "local".to_string(),
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+            scratch_root: "/var/tmp/cluster-scratch".to_string(),
+            cache_path: "/var/lib/cluster/snapshot.json".to_string(),
+            health_http_timeout_ms: 2000,
+            min_drain_propagation_ms: 1500,
+            skip_http_health_probe: false,
+        }
+    }
+}
+
+pub struct Agent {
+    pub config: AgentConfig,
+    pub store: Store,
+    pub runtime: Arc<dyn ContainerRuntime>,
+    pub secrets: Arc<dyn SecretProvider>,
+    pub iam: LocalIamBroker,
+    pub routing_table: Arc<ArcSwap<RoutingTable>>,
+    pub snapshot_cache: LocalSnapshotCache,
+    http: reqwest::Client,
+    last_revision: Mutex<i64>,
+    instance_iam_tokens: Mutex<HashMap<String, String>>,
+}
+
+impl Agent {
+    pub fn new(
+        config: AgentConfig,
+        store: Store,
+        runtime: Arc<dyn ContainerRuntime>,
+        secrets: Arc<dyn SecretProvider>,
+        iam: LocalIamBroker,
+        routing_table: Arc<ArcSwap<RoutingTable>>,
+    ) -> Self {
+        let snapshot_cache = LocalSnapshotCache::new(&config.cache_path);
+        // Hydrate proxy routing table from local disk cache immediately on boot
+        // so traffic keeps flowing even if Postgres is temporarily unreachable.
+        if let Ok(Some(cached)) = snapshot_cache.load() {
+            let table = RoutingTable::from_snapshot(&cached, &config.node_id);
+            routing_table.store(Arc::new(table));
+            info!(
+                revision = cached.revision,
+                "hydrated routing table from local cache"
+            );
+        }
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(
+                config.health_http_timeout_ms,
+            ))
+            .build()
+            .expect("valid reqwest client");
+        Self {
+            config,
+            store,
+            runtime,
+            secrets,
+            iam,
+            routing_table,
+            snapshot_cache,
+            http,
+            last_revision: Mutex::new(-1),
+            instance_iam_tokens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn register_node(&self) -> anyhow::Result<()> {
+        self.store
+            .upsert_node(
+                &self.config.node_id,
+                &self.config.vpc_ip,
+                self.config.tailscale_ip.as_deref(),
+                self.config.admin_port,
+                &self.config.az,
+                self.config.cpu_millicores,
+                self.config.memory_mb,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .await
+    }
+
+    /// Runs one full level-triggered reconciliation cycle:
+    /// 1) Refresh snapshot + Pingora routing table + local disk cache
+    /// 2) If this node acquires the short Postgres leader lease, run cluster placement,
+    ///    rollout state machine, auto-rollback, and stale-node detection
+    /// 3) Reconcile every local instance assigned to this node (start, probe, drain -> SIGTERM)
+    pub async fn reconcile_once(&self) -> anyhow::Result<ClusterSnapshot> {
+        let snapshot = self.refresh_snapshot(true).await?;
+
+        let is_leader = self
+            .store
+            .try_acquire_lease("leader", &self.config.node_id, Duration::seconds(15))
+            .await?;
+
+        if is_leader {
+            self.reconcile_as_leader(&snapshot).await?;
+        }
+
+        // Reload snapshot if leader made scheduling changes so this node acts immediately.
+        let snapshot = if is_leader {
+            self.refresh_snapshot(false).await?
+        } else {
+            snapshot
+        };
+
+        self.reconcile_local_instances(&snapshot).await?;
+        self.refresh_snapshot(false).await
+    }
+
+    pub async fn refresh_snapshot(&self, force: bool) -> anyhow::Result<ClusterSnapshot> {
+        let rev = self.store.get_revision().await?;
+        let last = *self.last_revision.lock().unwrap();
+        if !force && rev == last {
+            if let Ok(Some(cached)) = self.snapshot_cache.load() {
+                return Ok(cached);
+            }
+        }
+        let snapshot = self.store.load_snapshot().await?;
+        let table = RoutingTable::from_snapshot(&snapshot, &self.config.node_id);
+        self.routing_table.store(Arc::new(table));
+        if let Err(err) = self.snapshot_cache.save(&snapshot) {
+            warn!(error = %err, "failed to save local snapshot cache");
+        }
+        *self.last_revision.lock().unwrap() = snapshot.revision;
+        Ok(snapshot)
+    }
+
+    pub async fn sync_secrets_once(
+        &self,
+        only_service: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        let services = self.store.list_services().await?;
+        let mut updated = Vec::new();
+        for svc in services {
+            if let Some(target) = only_service
+                && svc.name != target
+            {
+                continue;
+            }
+            if svc.secret_refs.is_empty() {
+                continue;
+            }
+            let digest = self.secrets.compute_digest(&svc.secret_refs).await?;
+            if self
+                .store
+                .update_service_secrets_digest(&svc.name, &digest)
+                .await?
+            {
+                info!(service = %svc.name, digest = %digest, "secret version changed; triggering rolling update");
+                let _ = self
+                    .store
+                    .record_event(
+                        "secret.synced",
+                        Some(&svc.name),
+                        Some(&self.config.node_id),
+                        None,
+                        &format!("Secrets digest updated to {digest}; rolling update scheduled"),
+                        json!({ "secrets_digest": digest }),
+                    )
+                    .await;
+                updated.push(svc.name);
+            }
+        }
+        Ok(updated)
+    }
+
+    pub async fn prune_images_once(&self) -> anyhow::Result<usize> {
+        let services = self.store.list_services().await?;
+        let mut keep = HashSet::new();
+        for svc in services {
+            keep.insert(svc.image);
+            if let Some(prev) = svc.previous_image {
+                keep.insert(prev);
+            }
+            for dep in self.store.list_deployments(&svc.name, 2).await? {
+                keep.insert(dep.to_image);
+                if let Some(from) = dep.from_image {
+                    keep.insert(from);
+                }
+            }
+        }
+        self.runtime.prune_unused_images(&keep).await
+    }
+
+    async fn reconcile_as_leader(&self, snapshot: &ClusterSnapshot) -> anyhow::Result<()> {
+        let offline = self
+            .store
+            .mark_stale_nodes_offline(Duration::seconds(20))
+            .await?;
+        for node_id in &offline {
+            warn!(node = %node_id, "marked stale node offline");
+            let _ = self
+                .store
+                .record_event(
+                    "node.offline",
+                    None,
+                    Some(node_id),
+                    None,
+                    "Node missed heartbeats for >20s; marked offline",
+                    json!({}),
+                )
+                .await;
+        }
+
+        let ready_nodes: Vec<&Node> = snapshot
+            .nodes
+            .iter()
+            .filter(|n| n.status == NodeStatus::Ready && !offline.contains(&n.id))
+            .collect();
+        let node_status: HashMap<&str, NodeStatus> = snapshot
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.status))
+            .collect();
+
+        // Mark instances on offline nodes as failed so replacements schedule immediately.
+        for inst in &snapshot.instances {
+            if inst.status.is_live()
+                && node_status.get(inst.node_id.as_str()) == Some(&NodeStatus::Offline)
+            {
+                self.store
+                    .finish_instance(
+                        &inst.id,
+                        InstanceStatus::Failed,
+                        Some("node_offline"),
+                        None,
+                        None,
+                    )
+                    .await?;
+            }
+        }
+
+        if ready_nodes.is_empty() {
+            return Ok(());
+        }
+
+        // Count live instances per node for balanced placement.
+        let mut load_by_node: HashMap<String, usize> =
+            ready_nodes.iter().map(|n| (n.id.clone(), 0usize)).collect();
+        for inst in &snapshot.instances {
+            if inst.status.is_live()
+                && let Some(c) = load_by_node.get_mut(&inst.node_id)
+            {
+                *c += 1;
+            }
+        }
+
+        for svc in &snapshot.services {
+            self.reconcile_service_as_leader(
+                svc,
+                snapshot,
+                &ready_nodes,
+                &node_status,
+                &mut load_by_node,
+            )
+            .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn reconcile_service_as_leader(
+        &self,
+        svc: &Service,
+        snapshot: &ClusterSnapshot,
+        ready_nodes: &[&Node],
+        node_status: &HashMap<&str, NodeStatus>,
+        load_by_node: &mut HashMap<String, usize>,
+    ) -> anyhow::Result<()> {
+        let active_dep = self.store.active_deployment(&svc.name).await?;
+        let target_slot = match (&active_dep, svc.strategy) {
+            (Some(dep), DeployStrategy::BlueGreen) => dep.target_slot,
+            _ => svc.active_slot,
+        };
+
+        let all_live: Vec<&Instance> = snapshot
+            .instances
+            .iter()
+            .filter(|i| i.service_name == svc.name && i.status.is_live())
+            .collect();
+
+        // Check for automatic rollback on active deployments.
+        if let Some(dep) = &active_dep
+            && dep.status == DeploymentStatus::InProgress
+        {
+            let recent_all = self.store.list_instances(Some(&svc.name), false).await?;
+            let failed_for_gen = recent_all
+                .iter()
+                .find(|i| i.generation == dep.generation && i.status == InstanceStatus::Failed);
+            let timed_out = Utc::now() - dep.created_at
+                > Duration::seconds(i64::from(svc.deploy_timeout_seconds));
+
+            if (failed_for_gen.is_some() || timed_out) && svc.previous_image.is_some() {
+                let reason = failed_for_gen
+                    .and_then(|f| f.exit_reason.clone())
+                    .unwrap_or_else(|| "deploy_timeout".to_string());
+                let log_tail = failed_for_gen.and_then(|f| f.log_tail.clone());
+                warn!(service = %svc.name, reason = %reason, "auto-rolling back failed deployment");
+
+                // Drain any broken instances belonging to the failed generation.
+                for inst in &all_live {
+                    if inst.generation == dep.generation {
+                        self.store.start_instance_drain(&inst.id).await?;
+                    }
+                }
+                let prev = self
+                    .store
+                    .rollback_service(&svc.name, Some(&reason), log_tail.as_deref())
+                    .await?;
+                let _ = self
+                    .store
+                    .record_event(
+                        "deploy.auto_rollback",
+                        Some(&svc.name),
+                        Some(&self.config.node_id),
+                        None,
+                        &format!("Auto-rolled back to {prev} ({reason})"),
+                        json!({ "reason": reason, "previous_image": prev }),
+                    )
+                    .await;
+                return Ok(());
+            }
+        }
+
+        // Current-generation instances on READY nodes in target_slot.
+        let desired_live: Vec<&Instance> = all_live
+            .iter()
+            .copied()
+            .filter(|i| {
+                i.slot == target_slot
+                    && i.generation == svc.desired_generation
+                    && i.config_hash == svc.config_hash
+                    && i.status != InstanceStatus::Draining
+                    && node_status.get(i.node_id.as_str()) == Some(&NodeStatus::Ready)
+            })
+            .collect();
+
+        let desired_healthy_count = desired_live
+            .iter()
+            .filter(|i| i.status == InstanceStatus::Healthy)
+            .count() as i32;
+        let desired_starting_count = desired_live
+            .iter()
+            .filter(|i| i.status == InstanceStatus::Starting)
+            .count() as i32;
+
+        // 1. Scale up / surge missing desired replicas.
+        let missing = svc.replicas - (desired_healthy_count + desired_starting_count);
+        if missing > 0 {
+            // Rolling updates surge one instance at a time when existing healthy replicas serve traffic.
+            let surge_limit =
+                if svc.strategy == DeployStrategy::Rolling && desired_starting_count > 0 {
+                    0
+                } else if svc.strategy == DeployStrategy::Rolling
+                    && all_live.iter().any(|i| i.status == InstanceStatus::Healthy)
+                {
+                    1
+                } else {
+                    missing
+                };
+
+            let mut existing_nodes_for_svc: HashMap<String, usize> = HashMap::new();
+            for inst in &desired_live {
+                *existing_nodes_for_svc
+                    .entry(inst.node_id.clone())
+                    .or_default() += 1;
+            }
+
+            for _ in 0..surge_limit {
+                if let Some(chosen_node) = choose_node(
+                    ready_nodes,
+                    &existing_nodes_for_svc,
+                    load_by_node,
+                    svc.spread_across_nodes,
+                ) {
+                    let inst = Instance {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        service_name: svc.name.clone(),
+                        node_id: chosen_node.clone(),
+                        slot: target_slot,
+                        generation: svc.desired_generation,
+                        image: svc.image.clone(),
+                        config_hash: svc.config_hash.clone(),
+                        secrets_digest: svc.secrets_digest.clone(),
+                        host_port: None,
+                        container_id: None,
+                        status: InstanceStatus::Starting,
+                        exit_reason: None,
+                        exit_code: None,
+                        log_tail: None,
+                        drain_started_at: None,
+                        started_at: Utc::now(),
+                        updated_at: Utc::now(),
+                    };
+                    self.store.insert_instance(&inst).await?;
+                    *existing_nodes_for_svc
+                        .entry(chosen_node.clone())
+                        .or_default() += 1;
+                    *load_by_node.entry(chosen_node.clone()).or_default() += 1;
+                    info!(service = %svc.name, instance = %inst.id, node = %chosen_node, slot = %target_slot.as_str(), "scheduled instance");
+                }
+            }
+        }
+
+        // 2. Blue-green: once all replicas on the inactive target_slot are Healthy, mark AwaitingCutover.
+        if let Some(dep) = &active_dep
+            && svc.strategy == DeployStrategy::BlueGreen
+            && target_slot != svc.active_slot
+        {
+            if desired_healthy_count >= svc.replicas && dep.status == DeploymentStatus::InProgress {
+                self.store
+                    .update_deployment_status(dep.id, DeploymentStatus::AwaitingCutover, None, None)
+                    .await?;
+                let _ = self
+                    .store
+                    .record_event(
+                        "deploy.awaiting_cutover",
+                        Some(&svc.name),
+                        Some(&self.config.node_id),
+                        None,
+                        &format!(
+                            "Slot '{}' is healthy ({}/{}); run `cluster rollout {} --promote` to switch traffic",
+                            target_slot.as_str(),
+                            desired_healthy_count,
+                            svc.replicas,
+                            svc.name
+                        ),
+                        json!({ "slot": target_slot.as_str() }),
+                    )
+                    .await;
+            }
+            // Do NOT drain active_slot while awaiting cutover!
+            return Ok(());
+        }
+
+        // 3. Drain outdated, excess, or draining-node instances ONLY when enough healthy replacements exist.
+        let outdated: Vec<&Instance> = all_live
+            .iter()
+            .copied()
+            .filter(|i| {
+                i.status == InstanceStatus::Healthy
+                    && (i.generation != svc.desired_generation
+                        || i.config_hash != svc.config_hash
+                        || i.slot != svc.active_slot
+                        || node_status.get(i.node_id.as_str()) == Some(&NodeStatus::Draining))
+            })
+            .collect();
+
+        let total_healthy = all_live
+            .iter()
+            .filter(|i| i.status == InstanceStatus::Healthy)
+            .count() as i32;
+
+        if !outdated.is_empty() && (total_healthy > svc.replicas || svc.replicas == 0) {
+            let drainable = (total_healthy - svc.replicas).max(0) as usize;
+            for inst in outdated
+                .into_iter()
+                .take(drainable.max(usize::from(svc.replicas == 0)))
+            {
+                self.store.start_instance_drain(&inst.id).await?;
+                info!(service = %svc.name, instance = %inst.id, "started sequential drain for outdated instance");
+            }
+        } else if desired_healthy_count > svc.replicas {
+            // Scale-down of excess current-gen instances.
+            let excess = (desired_healthy_count - svc.replicas) as usize;
+            for inst in desired_live
+                .iter()
+                .filter(|i| i.status == InstanceStatus::Healthy)
+                .take(excess)
+            {
+                self.store.start_instance_drain(&inst.id).await?;
+            }
+        }
+
+        // 4. Mark active rolling deployment succeeded once desired replicas are healthy and no outdated remain.
+        if let Some(dep) = &active_dep
+            && dep.status == DeploymentStatus::InProgress
+            && desired_healthy_count >= svc.replicas
+            && all_live.iter().all(|i| {
+                i.generation == svc.desired_generation
+                    && i.config_hash == svc.config_hash
+                    && i.status == InstanceStatus::Healthy
+            })
+        {
+            self.store
+                .update_deployment_status(dep.id, DeploymentStatus::Succeeded, None, None)
+                .await?;
+            let _ = self
+                .store
+                .record_event(
+                    "deploy.succeeded",
+                    Some(&svc.name),
+                    Some(&self.config.node_id),
+                    None,
+                    &format!("Deployment #{} ({}) is healthy", dep.id, dep.to_image),
+                    json!({ "deployment_id": dep.id, "image": dep.to_image }),
+                )
+                .await;
+        }
+
+        Ok(())
+    }
+
+    async fn reconcile_local_instances(&self, snapshot: &ClusterSnapshot) -> anyhow::Result<()> {
+        let services_by_name: HashMap<&str, &Service> = snapshot
+            .services
+            .iter()
+            .map(|s| (s.name.as_str(), s))
+            .collect();
+
+        for inst in snapshot
+            .instances
+            .iter()
+            .filter(|i| i.node_id == self.config.node_id && i.status.is_live())
+        {
+            let Some(&svc) = services_by_name.get(inst.service_name.as_str()) else {
+                continue;
+            };
+
+            match inst.status {
+                InstanceStatus::Starting => {
+                    self.reconcile_starting_instance(svc, inst).await?;
+                }
+                InstanceStatus::Healthy => {
+                    self.reconcile_healthy_instance(inst).await?;
+                }
+                InstanceStatus::Draining => {
+                    self.reconcile_draining_instance(svc, inst).await?;
+                }
+                InstanceStatus::Stopped | InstanceStatus::Failed => {}
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_starting_instance(
+        &self,
+        svc: &Service,
+        inst: &Instance,
+    ) -> anyhow::Result<()> {
+        // Step A: Start container if not created yet.
+        let (container_id, host_port) = match &inst.container_id {
+            Some(cid) => (cid.clone(), inst.host_port),
+            None => {
+                if let Err(err) = self.runtime.pull_image(&inst.image).await {
+                    error!(service = %svc.name, instance = %inst.id, error = %err, "image pull failed");
+                    self.store
+                        .finish_instance(
+                            &inst.id,
+                            InstanceStatus::Failed,
+                            Some("image_pull_failed"),
+                            None,
+                            Some(&err.to_string()),
+                        )
+                        .await?;
+                    return Ok(());
+                }
+
+                let mut env = svc.env.clone();
+                if !svc.secret_refs.is_empty() {
+                    match self.secrets.resolve(&svc.secret_refs).await {
+                        Ok(resolved) => {
+                            for (k, v) in resolved.env {
+                                env.insert(k, v);
+                            }
+                        }
+                        Err(err) => {
+                            error!(service = %svc.name, error = %err, "failed to resolve secrets");
+                            self.store
+                                .finish_instance(
+                                    &inst.id,
+                                    InstanceStatus::Failed,
+                                    Some("secrets_error"),
+                                    None,
+                                    Some(&err.to_string()),
+                                )
+                                .await?;
+                            return Ok(());
+                        }
+                    }
+                }
+
+                // Inject ECS-style per-container AWS STS credential URL if service has an IAM role.
+                if let Some(role_arn) = &svc.iam_role_arn {
+                    let token = self.iam.issue_token(&svc.name, role_arn);
+                    env.insert(
+                        "AWS_CONTAINER_CREDENTIALS_FULL_URI".to_string(),
+                        format!(
+                            "http://{}:{}/v1/aws/credentials",
+                            self.config.vpc_ip, self.config.iam_broker_port
+                        ),
+                    );
+                    env.insert(
+                        "AWS_CONTAINER_AUTHORIZATION_TOKEN".to_string(),
+                        format!("Bearer {token}"),
+                    );
+                    self.instance_iam_tokens
+                        .lock()
+                        .unwrap()
+                        .insert(inst.id.clone(), token);
+                }
+
+                let scratch_dir = svc
+                    .scratch_mb
+                    .map(|_| format!("{}/{}", self.config.scratch_root, inst.id));
+
+                let spec = ContainerSpec {
+                    instance_id: inst.id.clone(),
+                    service_name: svc.name.clone(),
+                    image: inst.image.clone(),
+                    command: svc.command.clone(),
+                    env,
+                    container_port: svc.container_port,
+                    bind_ip: self.config.vpc_ip.clone(),
+                    memory_mb: svc.memory_mb,
+                    cpu_weight: svc.cpu_weight,
+                    scratch_dir,
+                };
+
+                match self.runtime.start_container(&spec).await {
+                    Ok(started) => {
+                        self.store
+                            .update_instance_running(
+                                &inst.id,
+                                &started.container_id,
+                                started.host_port,
+                                InstanceStatus::Starting,
+                            )
+                            .await?;
+                        (started.container_id, started.host_port)
+                    }
+                    Err(err) => {
+                        self.store
+                            .finish_instance(
+                                &inst.id,
+                                InstanceStatus::Failed,
+                                Some("start_failed"),
+                                None,
+                                Some(&err.to_string()),
+                            )
+                            .await?;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+
+        // Step B: Verify container didn't immediately crash/OOM.
+        let inspected = self.runtime.inspect_container(&container_id).await?;
+        if !inspected.running {
+            let reason = if inspected.oom_killed {
+                "oom_killed"
+            } else {
+                "exit_code"
+            };
+            let tail = self.runtime.tail_logs(&container_id, 50).await.ok();
+            self.store
+                .finish_instance(
+                    &inst.id,
+                    InstanceStatus::Failed,
+                    Some(reason),
+                    inspected.exit_code,
+                    tail.as_deref(),
+                )
+                .await?;
+            let _ = self
+                .store
+                .record_event(
+                    if inspected.oom_killed {
+                        "instance.oom"
+                    } else {
+                        "instance.crashed"
+                    },
+                    Some(&svc.name),
+                    Some(&self.config.node_id),
+                    Some(&inst.id),
+                    &format!(
+                        "Instance failed during startup ({reason}, exit {:?})",
+                        inspected.exit_code
+                    ),
+                    json!({ "exit_code": inspected.exit_code, "oom_killed": inspected.oom_killed }),
+                )
+                .await;
+            return Ok(());
+        }
+
+        // Step C: Run HTTP readiness probe if configured.
+        let healthy = match (&svc.health_path, host_port) {
+            (Some(path), Some(port)) if !self.config.skip_http_health_probe => {
+                let url = format!("http://{}:{}{}", self.config.vpc_ip, port, path);
+                match self.http.get(&url).send().await {
+                    Ok(resp) => resp.status().is_success(),
+                    Err(_) => false,
+                }
+            }
+            _ => true,
+        };
+
+        if healthy {
+            self.store
+                .update_instance_running(
+                    &inst.id,
+                    &container_id,
+                    host_port,
+                    InstanceStatus::Healthy,
+                )
+                .await?;
+            info!(service = %svc.name, instance = %inst.id, port = ?host_port, "instance marked healthy");
+        }
+        Ok(())
+    }
+
+    async fn reconcile_healthy_instance(&self, inst: &Instance) -> anyhow::Result<()> {
+        let Some(cid) = &inst.container_id else {
+            return Ok(());
+        };
+        let inspected = match self.runtime.inspect_container(cid).await {
+            Ok(v) => v,
+            Err(_) => return Ok(()),
+        };
+        if !inspected.running {
+            let reason = if inspected.oom_killed {
+                "oom_killed"
+            } else {
+                "exit_code"
+            };
+            let tail = self.runtime.tail_logs(cid, 50).await.ok();
+            self.revoke_iam_token(&inst.id);
+            self.store
+                .finish_instance(
+                    &inst.id,
+                    InstanceStatus::Failed,
+                    Some(reason),
+                    inspected.exit_code,
+                    tail.as_deref(),
+                )
+                .await?;
+            let _ = self
+                .store
+                .record_event(
+                    if inspected.oom_killed {
+                        "instance.oom"
+                    } else {
+                        "instance.crashed"
+                    },
+                    Some(&inst.service_name),
+                    Some(&self.config.node_id),
+                    Some(&inst.id),
+                    &format!(
+                        "Running instance exited unexpectedly ({reason}, exit {:?})",
+                        inspected.exit_code
+                    ),
+                    json!({ "exit_code": inspected.exit_code, "oom_killed": inspected.oom_killed }),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Strictly sequential drain-before-SIGTERM:
+    /// Only sends SIGTERM once `drain_started_at` is at least `min_drain_propagation_ms`
+    /// (and up to `svc.drain_seconds`) old so every Pingora proxy has already removed
+    /// this instance from active traffic pools.
+    async fn reconcile_draining_instance(
+        &self,
+        svc: &Service,
+        inst: &Instance,
+    ) -> anyhow::Result<()> {
+        let drain_started = inst.drain_started_at.unwrap_or(inst.updated_at);
+        let required_wait = Duration::milliseconds(
+            self.config
+                .min_drain_propagation_ms
+                .max(i64::from(svc.drain_seconds) * 1000),
+        );
+        if Utc::now() - drain_started < required_wait {
+            return Ok(());
+        }
+
+        if let Some(cid) = &inst.container_id {
+            let _ = self
+                .runtime
+                .stop_and_remove(cid, i64::from(svc.drain_seconds).max(1))
+                .await;
+        }
+        self.revoke_iam_token(&inst.id);
+        let scratch = format!("{}/{}", self.config.scratch_root, inst.id);
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        self.store
+            .finish_instance(
+                &inst.id,
+                InstanceStatus::Stopped,
+                Some("drained"),
+                Some(0),
+                None,
+            )
+            .await?;
+        info!(service = %svc.name, instance = %inst.id, "finished sequential drain and stopped container");
+        Ok(())
+    }
+
+    fn revoke_iam_token(&self, instance_id: &str) {
+        if let Some(token) = self.instance_iam_tokens.lock().unwrap().remove(instance_id) {
+            self.iam.revoke_token(&token);
+        }
+    }
+}
+
+fn choose_node(
+    ready_nodes: &[&Node],
+    existing_for_svc: &HashMap<String, usize>,
+    load_by_node: &HashMap<String, usize>,
+    spread: bool,
+) -> Option<String> {
+    ready_nodes
+        .iter()
+        .min_by_key(|n| {
+            let svc_count = if spread {
+                *existing_for_svc.get(&n.id).unwrap_or(&0)
+            } else {
+                0
+            };
+            let total_load = *load_by_node.get(&n.id).unwrap_or(&0);
+            (svc_count, total_load, n.id.as_str())
+        })
+        .map(|n| n.id.clone())
+}

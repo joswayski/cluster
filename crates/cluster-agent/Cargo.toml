@@ -1,0 +1,31 @@
+[package]
+name = "cluster-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+aws-config.workspace = true
+aws-sdk-secretsmanager.workspace = true
+aws-sdk-sts.workspace = true
+axum.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+cluster-core.workspace = true
+cluster-proxy.workspace = true
+cluster-runtime.workspace = true
+cron.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true

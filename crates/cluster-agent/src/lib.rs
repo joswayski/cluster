@@ -1,0 +1,181 @@
+pub mod admin;
+pub mod cron_runner;
+pub mod iam;
+pub mod reconciler;
+pub mod secrets;
+
+use crate::admin::{AdminState, build_admin_router};
+use crate::cron_runner::CronRunner;
+use crate::iam::LocalIamBroker;
+use crate::reconciler::{Agent, AgentConfig};
+use crate::secrets::SecretProvider;
+use arc_swap::ArcSwap;
+use chrono::Utc;
+use cluster_core::Store;
+use cluster_proxy::{RouteMetrics, RoutingTable, run_pingora_forever};
+use cluster_runtime::ContainerRuntime;
+use std::sync::Arc;
+use tracing::{error, info, warn};
+
+pub struct DaemonOptions {
+    pub agent_config: AgentConfig,
+    pub proxy_binds: Vec<String>,
+    pub admin_bind: String,
+    pub admin_token: Option<String>,
+    pub axiom_token: Option<String>,
+    pub axiom_dataset: Option<String>,
+}
+
+/// Starts the full single-binary node daemon:
+/// - Pingora 0.9.0 L7 edge & internal proxy on its dedicated thread
+/// - Per-container AWS ECS-style IAM credential broker
+/// - Tailscale/VPC admin HTTP+WebSocket API (`logs`, `exec`, `secrets sync`, `cron run`)
+/// - Level-triggered reconciler, heartbeat, secrets sync, image GC, and CronJob loops
+pub async fn run_daemon(
+    opts: DaemonOptions,
+    store: Store,
+    runtime: Arc<dyn ContainerRuntime>,
+    secrets: Arc<dyn SecretProvider>,
+    iam: LocalIamBroker,
+) -> anyhow::Result<()> {
+    let routing_table = Arc::new(ArcSwap::from_pointee(RoutingTable::empty(
+        &opts.agent_config.node_id,
+    )));
+    let metrics = RouteMetrics::new();
+
+    if let (Some(token), Some(dataset)) = (opts.axiom_token, opts.axiom_dataset) {
+        metrics.clone().spawn_axiom_flusher(token, dataset);
+    }
+
+    let agent = Arc::new(Agent::new(
+        opts.agent_config.clone(),
+        store.clone(),
+        runtime.clone(),
+        secrets.clone(),
+        iam.clone(),
+        routing_table.clone(),
+    ));
+    agent.register_node().await?;
+
+    let cron = Arc::new(CronRunner::new(
+        opts.agent_config.node_id.clone(),
+        opts.agent_config.vpc_ip.clone(),
+        store.clone(),
+        runtime,
+        secrets,
+    ));
+
+    // 1. Spawn Pingora proxy on its own OS thread (Pingora manages its own runtime).
+    if !opts.proxy_binds.is_empty() {
+        let binds = opts.proxy_binds.clone();
+        let node_id = opts.agent_config.node_id.clone();
+        let table = routing_table.clone();
+        let proxy_metrics = metrics.clone();
+        std::thread::Builder::new()
+            .name("pingora-proxy".into())
+            .spawn(move || {
+                if let Err(err) = run_pingora_forever(binds, node_id, table, proxy_metrics) {
+                    error!(error = %err, "Pingora proxy exited with error");
+                }
+            })?;
+    }
+
+    // 2. Spawn local ECS-style IAM credential broker.
+    let iam_bind = format!(
+        "{}:{}",
+        opts.agent_config.vpc_ip, opts.agent_config.iam_broker_port
+    );
+    let iam_listener = tokio::net::TcpListener::bind(&iam_bind).await?;
+    info!(bind = %iam_bind, "ECS-style IAM credential broker listening");
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(iam_listener, iam.router()).await {
+            error!(error = %err, "IAM broker exited");
+        }
+    });
+
+    // 3. Spawn Tailscale/VPC admin HTTP+WS server.
+    let admin_router = build_admin_router(AdminState {
+        agent: agent.clone(),
+        cron: cron.clone(),
+        metrics,
+        auth_token: opts.admin_token,
+    });
+    let admin_listener = tokio::net::TcpListener::bind(&opts.admin_bind).await?;
+    info!(bind = %opts.admin_bind, "node admin API listening");
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(admin_listener, admin_router).await {
+            error!(error = %err, "admin API exited");
+        }
+    });
+
+    // 4. Spawn heartbeat loop (every 5s).
+    {
+        let store = store.clone();
+        let node_id = opts.agent_config.node_id.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                if let Err(err) = store.heartbeat_node(&node_id).await {
+                    warn!(error = %err, "heartbeat failed (data plane continues via local cache)");
+                }
+            }
+        });
+    }
+
+    // 5. Spawn AWS Secrets Manager VersionId watcher (every 60s on leader).
+    {
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                if let Ok(Some(holder)) = agent.store.lease_holder("leader").await
+                    && holder == agent.config.node_id
+                    && let Err(err) = agent.sync_secrets_once(None).await
+                {
+                    warn!(error = %err, "periodic secrets sync failed");
+                }
+            }
+        });
+    }
+
+    // 6. Spawn CronJob ticker (every 10s; Postgres UNIQUE enforces at-most-once across nodes).
+    {
+        let cron = cron.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            loop {
+                interval.tick().await;
+                if let Err(err) = cron.tick_at(Utc::now()).await {
+                    warn!(error = %err, "cron tick failed");
+                }
+            }
+        });
+    }
+
+    // 7. Spawn daily image garbage collector (keeps active + last 2 rollback images).
+    {
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            loop {
+                interval.tick().await;
+                match agent.prune_images_once().await {
+                    Ok(n) if n > 0 => info!(removed = n, "pruned unused container images"),
+                    Ok(_) => {}
+                    Err(err) => warn!(error = %err, "image GC failed"),
+                }
+            }
+        });
+    }
+
+    // 8. Main reconciliation loop (1s cadence, resilient to transient Postgres outages).
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    loop {
+        interval.tick().await;
+        if let Err(err) = agent.reconcile_once().await {
+            warn!(error = %err, "reconcile tick failed; Pingora continues serving from cached snapshot");
+        }
+    }
+}

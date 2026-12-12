@@ -1,0 +1,24 @@
+[package]
+name = "cluster-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+cluster-core.workspace = true
+http.workspace = true
+pingora.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true

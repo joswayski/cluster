@@ -1,0 +1,132 @@
+# Declarative cluster manifest replacing 8+ Kubernetes YAML files per app.
+# Apply in depends_on order with: cluster apply cluster.example.toml --wait
+
+[services.caper-api]
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/caper:api-latest"
+replicas = 2
+strategy = "rolling"
+port = 3001
+health_path = "/healthz"
+drain_seconds = 15
+deploy_timeout_seconds = 120
+spread_across_nodes = true
+memory_mb = 512
+cpu_weight = 200
+scratch_mb = 12288
+iam_role_arn = "arn:aws:iam::395451633568:role/production-caper-api"
+
+[services.caper-api.env]
+CHAT_ENABLED = "true"
+MEDIA_ENABLED = "true"
+MEDIA_BIND = "0.0.0.0:3001"
+LOG_FORMAT = "json"
+ENVIRONMENT = "production"
+AWS_REGION = "us-east-1"
+
+[[services.caper-api.secrets]]
+env = "CF_SFU_APP_ID"
+secret_id = "production/apps/caper"
+json_key = "CF_SFU_APP_ID"
+
+[[services.caper-api.secrets]]
+env = "CF_SFU_APP_SECRET"
+secret_id = "production/apps/caper"
+json_key = "CF_SFU_APP_SECRET"
+
+[[services.caper-api.secrets]]
+env = "VALKEY_URL"
+secret_id = "production/apps/caper-account"
+json_key = "VALKEY_URL"
+
+[[services.caper-api.routes]]
+host = "api.caper.chat"
+path = "/"
+match_type = "prefix"
+
+[[services.caper-api.routes]]
+host = "caper.chat"
+path = "/api"
+match_type = "prefix"
+
+[services.caper-gateway]
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/caper:api-latest"
+command = ["--gateway"]
+replicas = 2
+strategy = "rolling"
+port = 3002
+health_path = "/healthz"
+drain_seconds = 30
+spread_across_nodes = true
+memory_mb = 512
+depends_on = ["caper-api"]
+
+[[services.caper-gateway.routes]]
+host = "caper.chat"
+path = "/api/chat/events"
+match_type = "exact"
+
+[[services.caper-gateway.routes]]
+host = "api.caper.chat"
+path = "/api/chat/events"
+match_type = "exact"
+
+[services.caper-web]
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/caper:web-latest"
+replicas = 2
+strategy = "blue-green"
+port = 3000
+health_path = "/"
+memory_mb = 512
+depends_on = ["caper-api", "caper-gateway"]
+
+[[services.caper-web.routes]]
+host = "caper.chat"
+path = "/"
+match_type = "prefix"
+
+[services.captures-api]
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/captures:api-latest"
+replicas = 2
+port = 3001
+health_path = "/healthz"
+memory_mb = 256
+iam_role_arn = "arn:aws:iam::395451633568:role/production-captures-api"
+
+[services.captures]
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/captures:web-latest"
+replicas = 2
+port = 3000
+memory_mb = 512
+depends_on = ["captures-api"]
+
+[[services.captures.routes]]
+host = "captur.es"
+path = "/"
+match_type = "prefix"
+
+[services.creditcardhoroscope]
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/creditcardhoroscope:latest"
+replicas = 2
+port = 3000
+memory_mb = 512
+
+[[services.creditcardhoroscope.routes]]
+host = "creditcardhoroscope.com"
+path = "/"
+match_type = "prefix"
+
+[services.godis]
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/godis:latest"
+replicas = 1
+memory_mb = 256
+spread_across_nodes = false
+
+[cron.cleanup-expired-sessions]
+schedule = "0 4 * * *"
+timezone = "America/New_York"
+image = "395451633568.dkr.ecr.us-east-1.amazonaws.com/production/caper:api-latest"
+command = ["--prune-sessions"]
+concurrency_policy = "forbid"
+missed_policy = "skip"
+start_timeout_seconds = 60
+max_runtime_seconds = 600
