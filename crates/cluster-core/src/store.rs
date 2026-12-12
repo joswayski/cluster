@@ -20,6 +20,80 @@ impl Store {
         Self::connect_with_schema(database_url, None).await
     }
 
+    /// Ensures the target database referenced by `database_url` exists.
+    /// If Postgres rejects the initial connection with `3D000` (database does
+    /// not exist), connects to the `postgres` maintenance database using the
+    /// same credentials and runs `CREATE DATABASE "<db>"`.
+    pub async fn ensure_database_exists(database_url: &str) -> anyhow::Result<bool> {
+        use std::str::FromStr;
+        let opts = sqlx::postgres::PgConnectOptions::from_str(database_url)
+            .context("parsing DATABASE_URL")?;
+        let Some(target_db) = opts.get_database().map(str::to_string) else {
+            return Ok(false);
+        };
+        if target_db.is_empty() || target_db == "postgres" {
+            return Ok(false);
+        }
+
+        // Fast path: database already exists and accepts connections.
+        match PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect_with(opts.clone())
+            .await
+        {
+            Ok(pool) => {
+                pool.close().await;
+                return Ok(false);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let missing_db = msg.contains("3D000") || msg.contains("does not exist");
+                if !missing_db {
+                    return Err(err).context("connecting to cluster Postgres database");
+                }
+            }
+        }
+
+        if !target_db
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(anyhow!(
+                "invalid Postgres database name '{target_db}': use only ASCII letters, digits, underscores, or hyphens"
+            ));
+        }
+
+        let admin_opts = opts.database("postgres");
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect_with(admin_opts)
+            .await
+            .with_context(|| {
+                format!(
+                    "database '{target_db}' does not exist and connecting to maintenance DB 'postgres' failed"
+                )
+            })?;
+
+        let create_res = admin_pool
+            .execute(format!("CREATE DATABASE \"{target_db}\"").as_str())
+            .await;
+        admin_pool.close().await;
+
+        match create_res {
+            Ok(_) => Ok(true),
+            Err(err) if err.to_string().contains("42P04") || err.to_string().contains("already exists") => {
+                Ok(false)
+            }
+            Err(err) => Err(err).with_context(|| {
+                format!(
+                    "failed to create database '{target_db}' automatically (create it in PlanetScale or grant CREATEDB)"
+                )
+            }),
+        }
+    }
+
     /// Connects to Postgres and optionally isolates all `cluster` tables and
     /// `_sqlx_migrations` inside a dedicated schema (e.g. `cluster`) so an
     /// existing PlanetScale Postgres database can be shared safely.

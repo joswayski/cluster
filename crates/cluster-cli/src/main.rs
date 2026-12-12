@@ -327,6 +327,9 @@ async fn main() -> anyhow::Result<()> {
         }
         other => {
             let db_url = require_db_url(cli.database_url)?;
+            if matches!(other, Commands::Init) && Store::ensure_database_exists(&db_url).await? {
+                println!("Created Postgres database automatically.");
+            }
             let store = Store::connect_with_schema(&db_url, Some(&cli.schema)).await?;
             dispatch_db_command(other, &store, cli.admin_token.as_deref()).await?;
         }
