@@ -27,7 +27,10 @@ impl Store {
         database_url: &str,
         schema: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let schema_name = match schema.map(str::trim).filter(|s| !s.is_empty()) {
+        let schema_name = match schema
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "public")
+        {
             Some(name) => {
                 if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                     return Err(anyhow!(

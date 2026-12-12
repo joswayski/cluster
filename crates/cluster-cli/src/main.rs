@@ -29,11 +29,12 @@ struct Cli {
     #[arg(long, env = "DATABASE_URL", global = true)]
     database_url: Option<String>,
 
-    /// Dedicated Postgres schema for cluster state tables (safe for sharing an existing DB)
+    /// Postgres schema for cluster tables (default: `public`, matching dedicated databases;
+    /// pass e.g. `--schema cluster` only when sharing a database with another app)
     #[arg(
         long,
         env = "CLUSTER_DB_SCHEMA",
-        default_value = "cluster",
+        default_value = "public",
         global = true
     )]
     schema: String,
