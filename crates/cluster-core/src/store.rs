@@ -31,8 +31,7 @@ impl Store {
     }
 
     /// Parses a Postgres URL, stripping `sslrootcert=system` (which `libpq` accepts
-    /// from PlanetScale URLs but `sqlx` treats as a literal file path) and disabling
-    /// prepared statement caching automatically when connecting through PgBouncer (`6432`).
+    /// from PlanetScale URLs but `sqlx` treats as a literal file path).
     fn parse_pg_options(database_url: &str) -> anyhow::Result<sqlx::postgres::PgConnectOptions> {
         use std::str::FromStr;
         let sanitized = database_url
@@ -49,9 +48,11 @@ impl Store {
         {
             opts = opts.ssl_root_cert(bundle);
         }
-        if opts.get_port() == 6432 {
-            opts = opts.statement_cache_capacity(0);
-        }
+        // Keep sqlx's statement cache on, even through PgBouncer (`6432`): cached statements
+        // are named, and PgBouncer (`max_prepared_statements`) carries named statements
+        // across transaction-pooled server connections. Without the cache, sqlx prepares
+        // an unnamed statement and binds it in a later round trip, which PgBouncer may send
+        // to a different server connection ("unnamed prepared statement does not exist").
         Ok(opts)
     }
 

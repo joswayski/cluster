@@ -915,7 +915,12 @@ drain_seconds = 0
         .unwrap();
     assert_eq!(prev, "ecr/web:v1");
     tick(&[&agent], 4).await;
-    let web = live(&store, "web").await;
+    // Green's v2 instance may still be draining; only what serves traffic matters here.
+    let web: Vec<_> = live(&store, "web")
+        .await
+        .into_iter()
+        .filter(|i| i.status != InstanceStatus::Draining)
+        .collect();
     assert_eq!(web.len(), 1, "{web:?}");
     assert_eq!(web[0].id, blue.id, "the live v1 instance must be kept");
     assert_eq!(web[0].image, "ecr/web:v1");
