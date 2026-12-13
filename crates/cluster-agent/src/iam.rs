@@ -4,8 +4,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
@@ -16,6 +17,12 @@ pub struct EcsCredentialsResponse {
     pub secret_access_key: String,
     pub token: String,
     pub expiration: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedGrant {
+    service_name: String,
+    role_arn: String,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +39,7 @@ struct RoleGrant {
 pub struct LocalIamBroker {
     grants: Arc<Mutex<HashMap<String, RoleGrant>>>,
     sts: Option<aws_sdk_sts::Client>,
+    state_path: Option<PathBuf>,
 }
 
 impl LocalIamBroker {
@@ -39,6 +47,7 @@ impl LocalIamBroker {
         Self {
             grants: Arc::new(Mutex::new(HashMap::new())),
             sts,
+            state_path: None,
         }
     }
 
@@ -47,10 +56,67 @@ impl LocalIamBroker {
         Self::new(Some(aws_sdk_sts::Client::new(&cfg)))
     }
 
+    pub async fn from_env_with_state_path(state_path: PathBuf) -> Self {
+        let cfg = aws_config::load_from_env().await;
+        let mut grants = HashMap::new();
+        if let Ok(raw) = std::fs::read_to_string(&state_path)
+            && let Ok(saved) = serde_json::from_str::<HashMap<String, PersistedGrant>>(&raw)
+        {
+            for (token, g) in saved {
+                grants.insert(
+                    token,
+                    RoleGrant {
+                        service_name: g.service_name,
+                        role_arn: g.role_arn,
+                        cached: None,
+                    },
+                );
+            }
+        }
+        Self {
+            grants: Arc::new(Mutex::new(grants)),
+            sts: Some(aws_sdk_sts::Client::new(&cfg)),
+            state_path: Some(state_path),
+        }
+    }
+
+    fn persist(&self, map: &HashMap<String, RoleGrant>) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let persisted: HashMap<&String, PersistedGrant> = map
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    PersistedGrant {
+                        service_name: v.service_name.clone(),
+                        role_arn: v.role_arn.clone(),
+                    },
+                )
+            })
+            .collect();
+        if let Ok(bytes) = serde_json::to_vec(&persisted) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
     /// Registers a container-scoped bearer token bound to a single IAM role ARN.
     pub fn issue_token(&self, service_name: &str, role_arn: &str) -> String {
         let token = format!("clr-{}", uuid::Uuid::new_v4().simple());
-        self.grants.lock().unwrap().insert(
+        let mut map = self.grants.lock().unwrap();
+        map.insert(
             token.clone(),
             RoleGrant {
                 service_name: service_name.to_string(),
@@ -58,11 +124,15 @@ impl LocalIamBroker {
                 cached: None,
             },
         );
+        self.persist(&map);
         token
     }
 
     pub fn revoke_token(&self, token: &str) {
-        self.grants.lock().unwrap().remove(token);
+        let mut map = self.grants.lock().unwrap();
+        if map.remove(token).is_some() {
+            self.persist(&map);
+        }
     }
 
     pub fn router(self) -> Router {

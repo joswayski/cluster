@@ -657,19 +657,22 @@ impl Agent {
                 }
 
                 // Inject ECS-style per-container AWS STS credential URL if service has an IAM role.
+                // Uses 169.254.170.2 (the official AWS-SDK-allowlisted ECS credential link-local IP)
+                // and disables EC2 IMDS fallback so containers only ever see their scoped role.
                 if let Some(role_arn) = &svc.iam_role_arn {
                     let token = self.iam.issue_token(&svc.name, role_arn);
                     env.insert(
                         "AWS_CONTAINER_CREDENTIALS_FULL_URI".to_string(),
                         format!(
-                            "http://{}:{}/v1/aws/credentials",
-                            self.config.vpc_ip, self.config.iam_broker_port
+                            "http://169.254.170.2:{}/v1/aws/credentials",
+                            self.config.iam_broker_port
                         ),
                     );
                     env.insert(
                         "AWS_CONTAINER_AUTHORIZATION_TOKEN".to_string(),
                         format!("Bearer {token}"),
                     );
+                    env.insert("AWS_EC2_METADATA_DISABLED".to_string(), "true".to_string());
                     self.instance_iam_tokens
                         .lock()
                         .unwrap()

@@ -354,10 +354,14 @@ async fn async_main() -> anyhow::Result<()> {
                         }
                     }
                 };
+                let iam_state_path = std::path::Path::new(&cache_path)
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("/var/lib/cluster"))
+                    .join("iam-grants.json");
                 (
                     rt,
                     Arc::new(AwsSecretsProvider::from_env().await),
-                    LocalIamBroker::from_env().await,
+                    LocalIamBroker::from_env_with_state_path(iam_state_path).await,
                 )
             };
 

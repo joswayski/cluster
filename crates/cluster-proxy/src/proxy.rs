@@ -94,9 +94,19 @@ impl ProxyHttp for ClusterProxy {
         ctx.selected = Some(selected);
 
         // Plain HTTP over loopback / VPC / WireGuard (no BoringSSL/OpenSSL C build needed).
+        let is_upgrade = req.headers.get("upgrade").is_some();
+        let is_sse = req
+            .headers
+            .get("accept")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("text/event-stream"));
         let mut peer = HttpPeer::new(addr, false, String::new());
         peer.options.connection_timeout = Some(Duration::from_secs(3));
-        peer.options.read_timeout = Some(Duration::from_secs(60));
+        peer.options.read_timeout = if is_upgrade || is_sse {
+            None
+        } else {
+            Some(Duration::from_secs(300))
+        };
         peer.options.write_timeout = Some(Duration::from_secs(60));
         Ok(Box::new(peer))
     }

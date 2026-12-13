@@ -80,11 +80,10 @@ pub async fn run_daemon(
             })?;
     }
 
-    // 2. Spawn local ECS-style IAM credential broker.
-    let iam_bind = format!(
-        "{}:{}",
-        opts.agent_config.vpc_ip, opts.agent_config.iam_broker_port
-    );
+    // 2. Spawn local ECS-style IAM credential broker on all local interfaces (port 9444
+    //    is not exposed in EC2 security groups) so containers reach it via the AWS-SDK-allowlisted
+    //    link-local IP `169.254.170.2:9444` attached to `cluster0`.
+    let iam_bind = format!("0.0.0.0:{}", opts.agent_config.iam_broker_port);
     let iam_listener = tokio::net::TcpListener::bind(&iam_bind).await?;
     info!(bind = %iam_bind, "ECS-style IAM credential broker listening");
     tokio::spawn(async move {

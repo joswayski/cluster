@@ -29,6 +29,8 @@ const BRIDGE_NAME: &str = "cluster0";
 const BRIDGE_CIDR: &str = "10.88.0.1/16";
 const BRIDGE_GW: &str = "10.88.0.1";
 const BRIDGE_SUBNET: &str = "10.88.0.0/16";
+/// AWS-SDK-allowlisted link-local IP for `AWS_CONTAINER_CREDENTIALS_FULL_URI`.
+const ECS_IAM_LINK_LOCAL_CIDR: &str = "169.254.170.2/32";
 
 /// Zero-daemon Linux OCI container runtime backed directly by `runc` (or `crun`),
 /// kernel `overlayfs`, and a lightweight Linux bridge (`cluster0`) + `veth` + `iptables`.
@@ -416,6 +418,20 @@ impl OciRuntime {
             .await?;
             run_cmd("ip", &["addr", "add", BRIDGE_CIDR, "dev", BRIDGE_NAME]).await?;
         }
+        // Always ensure the AWS-SDK-allowlisted ECS credential IP is present on `cluster0`
+        // so containers reach the node's LocalIamBroker over plain HTTP link-local.
+        let _ = Command::new("ip")
+            .args([
+                "addr",
+                "replace",
+                ECS_IAM_LINK_LOCAL_CIDR,
+                "dev",
+                BRIDGE_NAME,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
         run_cmd("ip", &["link", "set", BRIDGE_NAME, "up"]).await?;
         let _ = fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n");
         let _ = fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", b"1\n");
@@ -849,10 +865,6 @@ impl ContainerRuntime for OciRuntime {
                 "options": ["nosuid", "noexec", "nodev", "ro"]
             }),
             serde_json::json!({
-                "destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
-                "options": ["nosuid", "nodev", "mode=1777", "size=65536k"]
-            }),
-            serde_json::json!({
                 "destination": "/etc/hosts", "type": "bind", "source": hosts_path,
                 "options": ["rbind", "ro"]
             }),
@@ -863,11 +875,29 @@ impl ContainerRuntime for OciRuntime {
         ];
         if let Some(scratch) = &spec.scratch_dir {
             fs::create_dir_all(scratch)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(scratch, fs::Permissions::from_mode(0o1777));
+            }
+            // Back `/tmp` and `/var/tmp/scratch` with the host EBS scratch dir so large
+            // uploads (e.g. caper-api media processing) stream to disk instead of RAM.
+            mounts.push(serde_json::json!({
+                "destination": "/tmp",
+                "type": "bind",
+                "source": scratch,
+                "options": ["rbind", "rw"]
+            }));
             mounts.push(serde_json::json!({
                 "destination": "/var/tmp/scratch",
                 "type": "bind",
                 "source": scratch,
                 "options": ["rbind", "rw"]
+            }));
+        } else {
+            mounts.push(serde_json::json!({
+                "destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
+                "options": ["nosuid", "nodev", "mode=1777", "size=65536k"]
             }));
         }
 
