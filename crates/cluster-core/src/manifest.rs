@@ -165,10 +165,81 @@ pub fn parse_five_field_cron(expr: &str) -> Result<cron::Schedule, String> {
             fields.len()
         ));
     }
-    // In `cron` crate, day-of-month and day-of-week cannot both be `*` unless
-    // we pass standard `?` when the other is constrained, or `* *` (which cron 0.15 accepts).
-    let seven = format!("0 {} *", fields.join(" "));
+    let dow = unix_day_of_week_to_cron_crate(fields[4])?;
+    let seven = format!(
+        "0 {} {} {} {} {dow} *",
+        fields[0], fields[1], fields[2], fields[3]
+    );
     cron::Schedule::from_str(&seven).map_err(|e| e.to_string())
+}
+
+/// Unix cron numbers weekdays 0-7 with 0 and 7 both Sunday, while the `cron` crate
+/// numbers them 1-7 starting at Sunday, so `1-5` (Mon-Fri) would silently run Sun-Thu.
+/// Numeric items are expanded to an explicit day list in the crate's numbering;
+/// `*` and named days (`MON-FRI`) mean the same thing in both and pass through.
+fn unix_day_of_week_to_cron_crate(field: &str) -> Result<String, String> {
+    if field.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return Ok(field.to_string());
+    }
+    let mut days = [false; 7];
+    for item in field.split(',') {
+        let (range, step) = match item.split_once('/') {
+            Some((r, s)) => (
+                r,
+                s.parse::<u8>()
+                    .ok()
+                    .filter(|&s| s > 0)
+                    .ok_or_else(|| format!("invalid day-of-week step in '{item}'"))?,
+            ),
+            None => (item, 1),
+        };
+        let parse_day = |s: &str| {
+            s.parse::<u8>()
+                .ok()
+                .filter(|&d| d <= 7)
+                .ok_or_else(|| format!("invalid day of week '{s}' (expected 0-7 or SUN-SAT)"))
+        };
+        let (start, end) = match range {
+            "*" => (0, 6),
+            r => match r.split_once('-') {
+                Some((a, b)) => (parse_day(a)?, parse_day(b)?),
+                None if item.contains('/') => (parse_day(r)?, 6),
+                None => {
+                    let d = parse_day(r)?;
+                    (d, d)
+                }
+            },
+        };
+        if start > end {
+            return Err(format!("invalid day-of-week range '{range}'"));
+        }
+        for d in (start..=end).step_by(usize::from(step)) {
+            days[usize::from(d % 7)] = true;
+        }
+    }
+    if days.iter().all(|&d| d) {
+        return Ok("*".to_string());
+    }
+    Ok(days
+        .iter()
+        .enumerate()
+        .filter(|&(_, &on)| on)
+        .map(|(d, _)| (d + 1).to_string())
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+/// Service and cron job names become container hostnames, `/etc/hosts` entries,
+/// `<name>.cluster.internal` routes, and `CLUSTER_SERVICE_<NAME>_URL` variables,
+/// so they must be DNS labels.
+fn is_dns_label(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
 }
 
 impl ClusterManifest {
@@ -179,7 +250,15 @@ impl ClusterManifest {
     }
 
     pub fn validate(&self) -> Result<(), ManifestError> {
+        let mut route_owners: HashMap<(String, &str, &str), &str> = HashMap::new();
         for (name, svc) in &self.services {
+            if !is_dns_label(name) {
+                return Err(ManifestError::InvalidService(
+                    name.clone(),
+                    "name must be lowercase letters, digits, and '-' (at most 63 characters)"
+                        .into(),
+                ));
+            }
             if svc.image.trim().is_empty() {
                 return Err(ManifestError::InvalidService(
                     name.clone(),
@@ -204,6 +283,35 @@ impl ClusterManifest {
                     "cpu_weight must be between 1 and 10000".into(),
                 ));
             }
+            if svc.port.is_some_and(|p| !(1..=65_535).contains(&p)) {
+                return Err(ManifestError::InvalidService(
+                    name.clone(),
+                    "port must be between 1 and 65535".into(),
+                ));
+            }
+            if svc
+                .health_path
+                .as_ref()
+                .is_some_and(|p| !p.starts_with('/'))
+            {
+                return Err(ManifestError::InvalidService(
+                    name.clone(),
+                    "health_path must start with '/'".into(),
+                ));
+            }
+            if svc.drain_seconds < 0 || svc.deploy_timeout_seconds <= 0 {
+                return Err(ManifestError::InvalidService(
+                    name.clone(),
+                    "drain_seconds cannot be negative and deploy_timeout_seconds must be positive"
+                        .into(),
+                ));
+            }
+            if svc.scratch_mb.is_some_and(|mb| mb <= 0) {
+                return Err(ManifestError::InvalidService(
+                    name.clone(),
+                    "scratch_mb must be positive".into(),
+                ));
+            }
             if !svc.routes.is_empty() && svc.port.is_none() {
                 return Err(ManifestError::InvalidService(
                     name.clone(),
@@ -215,6 +323,24 @@ impl ClusterManifest {
                     return Err(ManifestError::InvalidService(
                         name.clone(),
                         format!("route path '{}' must start with '/'", route.path),
+                    ));
+                }
+                // Routes are unique per (host, path, match_type) cluster-wide; applying a
+                // second service with the same route would silently take it over.
+                let key = (
+                    route.host.trim().to_ascii_lowercase(),
+                    route.path.as_str(),
+                    route.match_type.as_str(),
+                );
+                if let Some(owner) = route_owners.insert(key, name) {
+                    return Err(ManifestError::InvalidService(
+                        name.clone(),
+                        format!(
+                            "route {}{} ({}) is already declared by service '{owner}'",
+                            route.host,
+                            route.path,
+                            route.match_type.as_str()
+                        ),
                     ));
                 }
             }
@@ -229,6 +355,13 @@ impl ClusterManifest {
         let _ = self.service_deploy_order()?;
 
         for (name, job) in &self.cron {
+            if !is_dns_label(name) {
+                return Err(ManifestError::InvalidCron(
+                    name.clone(),
+                    "name must be lowercase letters, digits, and '-' (at most 63 characters)"
+                        .into(),
+                ));
+            }
             if job.image.trim().is_empty() {
                 return Err(ManifestError::InvalidCron(
                     name.clone(),
@@ -237,6 +370,22 @@ impl ClusterManifest {
             }
             parse_five_field_cron(&job.schedule)
                 .map_err(|e| ManifestError::InvalidCron(name.clone(), e))?;
+            // Unix cron runs when EITHER a restricted day-of-month OR day-of-week matches;
+            // the scheduler would require both, so refuse the ambiguous form.
+            let fields: Vec<&str> = job.schedule.split_whitespace().collect();
+            if fields[2] != "*" && fields[4] != "*" {
+                return Err(ManifestError::InvalidCron(
+                    name.clone(),
+                    "restrict either day-of-month or day-of-week, not both (use two cron jobs)"
+                        .into(),
+                ));
+            }
+            if job.starting_deadline_seconds < 0 {
+                return Err(ManifestError::InvalidCron(
+                    name.clone(),
+                    "starting_deadline_seconds cannot be negative".into(),
+                ));
+            }
             Tz::from_str(&job.timezone).map_err(|_| {
                 ManifestError::InvalidCron(
                     name.clone(),
@@ -377,6 +526,68 @@ timezone = "America/New_York"
 image = "img:backup"
 "#;
         assert!(ClusterManifest::parse_toml(ok).is_ok());
+    }
+
+    #[test]
+    fn day_of_week_uses_unix_numbering() {
+        use chrono::{Datelike, TimeZone, Utc, Weekday};
+        // Sunday 2026-06-07 00:30 UTC; collect the weekdays of the next 7 daily fires.
+        let start = Utc.with_ymd_and_hms(2026, 6, 7, 0, 30, 0).unwrap();
+        let days = |expr: &str| -> Vec<Weekday> {
+            parse_five_field_cron(expr)
+                .unwrap()
+                .after(&start)
+                .take_while(|t| *t < start + chrono::Duration::days(7))
+                .map(|t| t.weekday())
+                .collect()
+        };
+        use Weekday::*;
+        assert_eq!(days("0 9 * * 1-5"), vec![Mon, Tue, Wed, Thu, Fri]);
+        assert_eq!(days("0 9 * * 0"), vec![Sun]);
+        assert_eq!(days("0 9 * * 7"), vec![Sun]);
+        assert_eq!(days("0 9 * * 5-7"), vec![Sun, Fri, Sat]);
+        assert_eq!(days("0 9 * * 6,0"), vec![Sun, Sat]);
+        assert_eq!(days("0 9 * * */2"), vec![Sun, Tue, Thu, Sat]);
+        assert_eq!(days("0 9 * * MON-FRI"), vec![Mon, Tue, Wed, Thu, Fri]);
+        assert_eq!(days("0 9 * * *").len(), 7);
+        assert!(parse_five_field_cron("0 9 * * 8").is_err());
+        assert!(parse_five_field_cron("0 9 * * 5-1").is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_routes_and_unsafe_names() {
+        let dup = r#"
+[services.a]
+image = "img:a"
+port = 3000
+[[services.a.routes]]
+host = "caper.chat"
+path = "/"
+
+[services.b]
+image = "img:b"
+port = 3000
+[[services.b.routes]]
+host = "Caper.Chat"
+path = "/"
+"#;
+        assert!(matches!(
+            ClusterManifest::parse_toml(dup),
+            Err(ManifestError::InvalidService(name, _)) if name == "b"
+        ));
+
+        let bad_name = r#"
+[services."../etc"]
+image = "img:a"
+"#;
+        assert!(ClusterManifest::parse_toml(bad_name).is_err());
+
+        let both_days = r#"
+[cron.report]
+schedule = "0 9 1 * 1"
+image = "img:report"
+"#;
+        assert!(ClusterManifest::parse_toml(both_days).is_err());
     }
 
     #[test]

@@ -180,6 +180,16 @@ impl LocalIamBroker {
         }
     }
 
+    /// Revokes every instance-bound grant whose instance `keep` rejects.
+    pub fn retain_instances(&self, keep: impl Fn(&str) -> bool) {
+        let mut map = self.grants.lock().unwrap();
+        let before = map.len();
+        map.retain(|_, g| g.instance_id.as_deref().is_none_or(&keep));
+        if map.len() != before {
+            self.persist(&map);
+        }
+    }
+
     pub fn router(self) -> Router {
         Router::new()
             .route("/v1/aws/credentials", get(handle_credentials))
@@ -206,7 +216,13 @@ impl LocalIamBroker {
         let resp = sts
             .assume_role()
             .role_arn(&grant.role_arn)
-            .role_session_name(format!("cluster-{}", grant.service_name))
+            // STS caps session names at 64 characters.
+            .role_session_name(
+                format!("cluster-{}", grant.service_name)
+                    .chars()
+                    .take(64)
+                    .collect::<String>(),
+            )
             .duration_seconds(3600)
             .send()
             .await

@@ -264,6 +264,11 @@ impl OciRuntime {
         let clean_digest = digest.replace(':', "_");
         let blob_path = self.root_dir.join("blobs").join(&clean_digest);
         if blob_path.exists() {
+            // Mark the cached blob as recently used so image GC leaves it alone mid-pull.
+            let _ = OpenOptions::new()
+                .append(true)
+                .open(&blob_path)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
             return Ok(blob_path);
         }
 
@@ -288,12 +293,32 @@ impl OciRuntime {
             .join(format!("{clean_digest}.{}.tmp", uuid::Uuid::new_v4()));
         let mut file = tokio::fs::File::create(&tmp).await?;
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let data = chunk?;
-            file.write_all(&data).await?;
+        let mut hasher = Sha256::new();
+        let written: anyhow::Result<()> = async {
+            while let Some(chunk) = stream.next().await {
+                let data = chunk?;
+                hasher.update(&data);
+                file.write_all(&data).await?;
+            }
+            file.flush().await?;
+            Ok(())
         }
-        file.flush().await?;
+        .await;
         drop(file);
+        // Blobs are cached forever by digest, so a truncated or corrupted download would
+        // break every later start of this image. Verify before caching.
+        let verified = written.and_then(|()| {
+            let actual = format!("sha256:{}", hex_encode(&hasher.finalize()));
+            if digest.starts_with("sha256:") && actual != digest {
+                Err(anyhow!("blob {digest} failed verification (got {actual})"))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(err) = verified {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
         fs::rename(&tmp, &blob_path)?;
         Ok(blob_path)
     }
@@ -401,6 +426,14 @@ impl OciRuntime {
             serde_json::to_vec_pretty(&img_cfg)?,
         )?;
         fs::write(staging.join("image.ref"), image.as_bytes())?;
+        // Blob digests this image was built from, so image GC can drop unreferenced blobs.
+        let mut blobs: Vec<&str> = vec![config_digest];
+        blobs.extend(
+            layers
+                .iter()
+                .filter_map(|l| l.get("digest").and_then(|v| v.as_str())),
+        );
+        fs::write(staging.join("blobs.json"), serde_json::to_vec(&blobs)?)?;
         if dir.exists() {
             let _ = fs::remove_dir_all(&dir);
         }
@@ -769,6 +802,210 @@ impl OciRuntime {
         serde_json::from_slice(&out.stdout).ok()
     }
 
+    /// Writes the bundle's hosts, resolv.conf, and OCI config, then starts it with
+    /// `runc`. The caller removes everything with `stop_and_remove` if this fails.
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_bundle(
+        &self,
+        spec: &ContainerSpec,
+        dir: &Path,
+        container_id: &str,
+        container_ip: &str,
+        cgroup_path: &str,
+        netns: &str,
+        process: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        // Write `/etc/hosts` (with CoreDNS-free cluster.internal service mappings) and `/etc/resolv.conf`.
+        let hosts_path = dir.join("hosts");
+        let hosts_body = format_hosts_file(container_ip, container_id, &spec.extra_hosts);
+        fs::write(&hosts_path, hosts_body)?;
+
+        let resolv_path = dir.join("resolv.conf");
+        write_resolv_conf(&resolv_path)?;
+
+        let mut mounts = vec![
+            serde_json::json!({ "destination": "/proc", "type": "proc", "source": "proc" }),
+            serde_json::json!({
+                "destination": "/dev", "type": "tmpfs", "source": "tmpfs",
+                "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]
+            }),
+            serde_json::json!({
+                "destination": "/dev/pts", "type": "devpts", "source": "devpts",
+                "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]
+            }),
+            serde_json::json!({
+                "destination": "/dev/shm", "type": "tmpfs", "source": "shm",
+                "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]
+            }),
+            serde_json::json!({
+                "destination": "/sys", "type": "sysfs", "source": "sysfs",
+                "options": ["nosuid", "noexec", "nodev", "ro"]
+            }),
+            serde_json::json!({
+                "destination": "/etc/hosts", "type": "bind", "source": hosts_path,
+                "options": ["rbind", "ro"]
+            }),
+            serde_json::json!({
+                "destination": "/etc/resolv.conf", "type": "bind", "source": resolv_path,
+                "options": ["rbind", "ro"]
+            }),
+        ];
+        if let Some(scratch) = &spec.scratch_dir {
+            fs::create_dir_all(scratch)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(scratch, fs::Permissions::from_mode(0o1777));
+            }
+            // Back `/tmp` and `/var/tmp/scratch` with the host EBS scratch dir so large
+            // uploads (e.g. caper-api media processing) stream to disk instead of RAM.
+            mounts.push(serde_json::json!({
+                "destination": "/tmp",
+                "type": "bind",
+                "source": scratch,
+                "options": ["rbind", "rw"]
+            }));
+            mounts.push(serde_json::json!({
+                "destination": "/var/tmp/scratch",
+                "type": "bind",
+                "source": scratch,
+                "options": ["rbind", "rw"]
+            }));
+        } else {
+            mounts.push(serde_json::json!({
+                "destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
+                "options": ["nosuid", "nodev", "mode=1777", "size=65536k"]
+            }));
+        }
+
+        // Convert cgroups v2 CPU weight (1..=10000, default 100) to OCI cpu.shares (~1024 default).
+        let cpu_shares = ((i64::from(spec.cpu_weight) * 1024) / 100).clamp(2, 262_144);
+        let mem_limit = i64::from(spec.memory_mb) * 1024 * 1024;
+        let netns_path = format!("/var/run/netns/{netns}");
+
+        let oci_config = serde_json::json!({
+            "ociVersion": "1.0.2",
+            "process": process,
+            "root": {
+                "path": dir.join("merged"),
+                "readonly": false
+            },
+            "hostname": container_id,
+            "mounts": mounts,
+            "linux": {
+                "cgroupsPath": cgroup_path,
+                "resources": {
+                    "memory": { "limit": mem_limit },
+                    "cpu": { "shares": cpu_shares }
+                },
+                "namespaces": [
+                    { "type": "pid" },
+                    { "type": "ipc" },
+                    { "type": "uts" },
+                    { "type": "mount" },
+                    { "type": "cgroup" },
+                    { "type": "network", "path": netns_path }
+                ],
+                "maskedPaths": [
+                    "/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats",
+                    "/proc/timer_list", "/proc/timer_stats", "/proc/sched_debug", "/sys/firmware"
+                ],
+                "readonlyPaths": [
+                    "/proc/asound", "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"
+                ]
+            }
+        });
+        {
+            // The config embeds secret env values, so only root may read it.
+            let config_bytes = serde_json::to_vec_pretty(&oci_config)?;
+            let config_path = dir.join("config.json");
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&config_path)?;
+                f.write_all(&config_bytes)?;
+            }
+            #[cfg(not(unix))]
+            fs::write(&config_path, &config_bytes)?;
+        }
+
+        let log_path = dir.join("app.log");
+        let log_out = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        let log_err = log_out.try_clone()?;
+
+        if spec.instance_id.starts_with("cron-") {
+            // Oneshot cron containers run under a lightweight `runc run` child so we capture
+            // their exact process exit code (0 = Succeeded, non-zero = Failed).
+            let mut child = Command::new(&self.runc_bin)
+                .arg("--root")
+                .arg(&self.runc_root)
+                .args(["run", "--bundle"])
+                .arg(dir)
+                .arg(container_id)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_out))
+                .stderr(Stdio::from(log_err))
+                .spawn()
+                .with_context(|| format!("spawning {} run for {container_id}", self.runc_bin))?;
+            let exit_file = dir.join("exit_code");
+            tokio::spawn(async move {
+                let code = match child.wait().await {
+                    Ok(status) => status.code().unwrap_or(1),
+                    Err(_) => 1,
+                };
+                let _ = fs::write(&exit_file, code.to_string());
+            });
+            return Ok(());
+        }
+
+        // Long-lived service containers use `runc create` + `runc start` so the app process
+        // inherits `app.log` directly and survives agent restarts with 0 MiB shim overhead.
+        let create_status = Command::new(&self.runc_bin)
+            .arg("--root")
+            .arg(&self.runc_root)
+            .args(["create", "--bundle"])
+            .arg(dir)
+            .arg(container_id)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_out))
+            .stderr(Stdio::from(log_err))
+            .status()
+            .await
+            .with_context(|| format!("running {} create for {container_id}", self.runc_bin))?;
+        if !create_status.success() {
+            let (log_tail, _) = read_log_tail(&log_path, 16 * 1024).unwrap_or_default();
+            return Err(anyhow!(
+                "{} create failed for {container_id} (status {create_status}): {log_tail}",
+                self.runc_bin
+            ));
+        }
+
+        let start_out = Command::new(&self.runc_bin)
+            .arg("--root")
+            .arg(&self.runc_root)
+            .args(["start", container_id])
+            .output()
+            .await
+            .with_context(|| format!("running {} start for {container_id}", self.runc_bin))?;
+        if !start_out.status.success() {
+            let stderr = String::from_utf8_lossy(&start_out.stderr);
+            return Err(anyhow!(
+                "{} start failed for {container_id}: {stderr}",
+                self.runc_bin
+            ));
+        }
+        Ok(())
+    }
+
     /// Zero-fork fast path for `inspect_container`: reads runc's `state.json` directly
     /// and verifies the init PID in `/proc/<pid>/stat` (including start-time check to
     /// rule out PID reuse). Returns `true` only when the container is definitely running;
@@ -874,72 +1111,6 @@ impl ContainerRuntime for OciRuntime {
         } else {
             short_id.to_ascii_lowercase()
         };
-        let container_id = format!("cluster-{}", spec.instance_id);
-        let dir = self.container_dir(&container_id);
-        let upper = dir.join("upper");
-        let work = dir.join("work");
-        let merged = dir.join("merged");
-        fs::create_dir_all(&upper)?;
-        fs::create_dir_all(&work)?;
-        fs::create_dir_all(&merged)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
-
-        // Mount instant copy-on-write overlayfs over the shared read-only base rootfs.
-        let mount_opts = format!(
-            "lowerdir={},upperdir={},workdir={}",
-            base_rootfs.display(),
-            upper.display(),
-            work.display()
-        );
-        run_cmd(
-            "mount",
-            &[
-                "-t",
-                "overlay",
-                "overlay",
-                "-o",
-                &mount_opts,
-                &merged.to_string_lossy(),
-            ],
-        )
-        .await?;
-
-        let (container_ip, host_port) =
-            self.allocate_ip_and_port(&spec.bind_ip, spec.container_port.is_some())?;
-        let (netns, veth_host) = match self
-            .setup_container_network(
-                &short_id,
-                &container_ip,
-                &spec.bind_ip,
-                spec.container_port,
-                host_port,
-            )
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.release_reservation(&container_ip, host_port);
-                let _ = Command::new("umount")
-                    .args(["-l", &merged.to_string_lossy()])
-                    .status()
-                    .await;
-                let _ = fs::remove_dir_all(&dir);
-                return Err(err);
-            }
-        };
-
-        // Write `/etc/hosts` (with CoreDNS-free cluster.internal service mappings) and `/etc/resolv.conf`.
-        let hosts_path = dir.join("hosts");
-        let hosts_body = format_hosts_file(&container_ip, &container_id, &spec.extra_hosts);
-        fs::write(&hosts_path, hosts_body)?;
-
-        let resolv_path = dir.join("resolv.conf");
-        write_resolv_conf(&resolv_path)?;
-
         // Build final argv: Entrypoint + (override command if given, else image Cmd).
         let mut args = img_cfg.entrypoint.clone();
         if !spec.command.is_empty() {
@@ -979,131 +1150,105 @@ impl ContainerRuntime for OciRuntime {
         } else {
             img_cfg.working_dir.clone()
         };
-
-        let cgroup_path = format!("/cluster/{container_id}");
-        let mut mounts = vec![
-            serde_json::json!({ "destination": "/proc", "type": "proc", "source": "proc" }),
-            serde_json::json!({
-                "destination": "/dev", "type": "tmpfs", "source": "tmpfs",
-                "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]
-            }),
-            serde_json::json!({
-                "destination": "/dev/pts", "type": "devpts", "source": "devpts",
-                "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]
-            }),
-            serde_json::json!({
-                "destination": "/dev/shm", "type": "tmpfs", "source": "shm",
-                "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]
-            }),
-            serde_json::json!({
-                "destination": "/sys", "type": "sysfs", "source": "sysfs",
-                "options": ["nosuid", "noexec", "nodev", "ro"]
-            }),
-            serde_json::json!({
-                "destination": "/etc/hosts", "type": "bind", "source": hosts_path,
-                "options": ["rbind", "ro"]
-            }),
-            serde_json::json!({
-                "destination": "/etc/resolv.conf", "type": "bind", "source": resolv_path,
-                "options": ["rbind", "ro"]
-            }),
-        ];
-        if let Some(scratch) = &spec.scratch_dir {
-            fs::create_dir_all(scratch)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(scratch, fs::Permissions::from_mode(0o1777));
-            }
-            // Back `/tmp` and `/var/tmp/scratch` with the host EBS scratch dir so large
-            // uploads (e.g. caper-api media processing) stream to disk instead of RAM.
-            mounts.push(serde_json::json!({
-                "destination": "/tmp",
-                "type": "bind",
-                "source": scratch,
-                "options": ["rbind", "rw"]
-            }));
-            mounts.push(serde_json::json!({
-                "destination": "/var/tmp/scratch",
-                "type": "bind",
-                "source": scratch,
-                "options": ["rbind", "rw"]
-            }));
-        } else {
-            mounts.push(serde_json::json!({
-                "destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
-                "options": ["nosuid", "nodev", "mode=1777", "size=65536k"]
-            }));
-        }
-
-        // Convert cgroups v2 CPU weight (1..=10000, default 100) to OCI cpu.shares (~1024 default).
-        let cpu_shares = ((i64::from(spec.cpu_weight) * 1024) / 100).clamp(2, 262_144);
-        let mem_limit = i64::from(spec.memory_mb) * 1024 * 1024;
-        let netns_path = format!("/var/run/netns/{netns}");
-
-        let oci_config = serde_json::json!({
-            "ociVersion": "1.0.2",
-            "process": {
-                "terminal": false,
-                "user": { "uid": uid, "gid": gid },
-                "args": args,
-                "env": env_vec,
-                "cwd": cwd,
-                "capabilities": {
-                    "bounding": ["CAP_NET_BIND_SERVICE"],
-                    "effective": ["CAP_NET_BIND_SERVICE"],
-                    "permitted": ["CAP_NET_BIND_SERVICE"]
-                },
-                "noNewPrivileges": true
+        let process = serde_json::json!({
+            "terminal": false,
+            "user": { "uid": uid, "gid": gid },
+            "args": args,
+            "env": env_vec,
+            "cwd": cwd,
+            "capabilities": {
+                "bounding": ["CAP_NET_BIND_SERVICE"],
+                "effective": ["CAP_NET_BIND_SERVICE"],
+                "permitted": ["CAP_NET_BIND_SERVICE"]
             },
-            "root": {
-                "path": merged,
-                "readonly": false
-            },
-            "hostname": container_id,
-            "mounts": mounts,
-            "linux": {
-                "cgroupsPath": cgroup_path,
-                "resources": {
-                    "memory": { "limit": mem_limit },
-                    "cpu": { "shares": cpu_shares }
-                },
-                "namespaces": [
-                    { "type": "pid" },
-                    { "type": "ipc" },
-                    { "type": "uts" },
-                    { "type": "mount" },
-                    { "type": "cgroup" },
-                    { "type": "network", "path": netns_path }
-                ],
-                "maskedPaths": [
-                    "/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats",
-                    "/proc/timer_list", "/proc/timer_stats", "/proc/sched_debug", "/sys/firmware"
-                ],
-                "readonlyPaths": [
-                    "/proc/asound", "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"
-                ]
-            }
+            "noNewPrivileges": true
         });
+
+        let container_id = format!("cluster-{}", spec.instance_id);
+        let dir = self.container_dir(&container_id);
+        let upper = dir.join("upper");
+        let work = dir.join("work");
+        let merged = dir.join("merged");
+        fs::create_dir_all(&upper)?;
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(&merged)?;
+        #[cfg(unix)]
         {
-            let config_bytes = serde_json::to_vec_pretty(&oci_config)?;
-            let config_path = dir.join("config.json");
-            #[cfg(unix)]
-            {
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&config_path)?;
-                f.write_all(&config_bytes)?;
-            }
-            #[cfg(not(unix))]
-            fs::write(&config_path, &config_bytes)?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
 
+        // Mount instant copy-on-write overlayfs over the shared read-only base rootfs.
+        let mount_opts = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            base_rootfs.display(),
+            upper.display(),
+            work.display()
+        );
+        run_cmd(
+            "mount",
+            &[
+                "-t",
+                "overlay",
+                "overlay",
+                "-o",
+                &mount_opts,
+                &merged.to_string_lossy(),
+            ],
+        )
+        .await?;
+
+        let (container_ip, host_port) =
+            match self.allocate_ip_and_port(&spec.bind_ip, spec.container_port.is_some()) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = Command::new("umount")
+                        .args(["-l", &merged.to_string_lossy()])
+                        .status()
+                        .await;
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(err);
+                }
+            };
+        let (netns, veth_host) = match self
+            .setup_container_network(
+                &short_id,
+                &container_ip,
+                &spec.bind_ip,
+                spec.container_port,
+                host_port,
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.release_reservation(&container_ip, host_port);
+                // Removes any half-created veth/netns/DNAT rules, the mount, and the bundle.
+                let partial = ContainerMeta {
+                    container_id: container_id.clone(),
+                    service_name: spec.service_name.clone(),
+                    image: spec.image.clone(),
+                    container_ip: container_ip.clone(),
+                    bind_ip: spec.bind_ip.clone(),
+                    container_port: spec.container_port,
+                    host_port,
+                    netns: format!("cl-{short_id}"),
+                    veth_host: format!("vh{short_id}"),
+                    cgroup_path: String::new(),
+                };
+                self.teardown_container_network(&partial).await;
+                let _ = Command::new("umount")
+                    .args(["-l", &merged.to_string_lossy()])
+                    .status()
+                    .await;
+                let _ = fs::remove_dir_all(&dir);
+                return Err(err);
+            }
+        };
+
+        // Record the container's network and mount before anything else can fail, so
+        // `stop_and_remove` can undo all of it from here on.
+        let cgroup_path = format!("/cluster/{container_id}");
         let meta = ContainerMeta {
             container_id: container_id.clone(),
             service_name: spec.service_name.clone(),
@@ -1112,86 +1257,37 @@ impl ContainerRuntime for OciRuntime {
             bind_ip: spec.bind_ip.clone(),
             container_port: spec.container_port,
             host_port,
-            netns,
+            netns: netns.clone(),
             veth_host,
-            cgroup_path,
+            cgroup_path: cgroup_path.clone(),
         };
-        fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
+        let meta_written = serde_json::to_vec_pretty(&meta)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| Ok(fs::write(dir.join("meta.json"), bytes)?));
         self.release_reservation(&container_ip, host_port);
-
-        let log_path = dir.join("app.log");
-        let log_out = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
-        let log_err = log_out.try_clone()?;
-
-        if spec.instance_id.starts_with("cron-") {
-            // Oneshot cron containers run under a lightweight `runc run` child so we capture
-            // their exact process exit code (0 = Succeeded, non-zero = Failed).
-            let mut child = Command::new(&self.runc_bin)
-                .arg("--root")
-                .arg(&self.runc_root)
-                .args(["run", "--bundle"])
-                .arg(&dir)
-                .arg(&container_id)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log_out))
-                .stderr(Stdio::from(log_err))
-                .spawn()
-                .with_context(|| format!("spawning {} run for {container_id}", self.runc_bin))?;
-            let exit_file = dir.join("exit_code");
-            tokio::spawn(async move {
-                let code = match child.wait().await {
-                    Ok(status) => status.code().unwrap_or(1),
-                    Err(_) => 1,
-                };
-                let _ = fs::write(&exit_file, code.to_string());
-            });
-        } else {
-            // Long-lived service containers use `runc create` + `runc start` so the app process
-            // inherits `app.log` directly and survives agent restarts with 0 MiB shim overhead.
-            let create_status = Command::new(&self.runc_bin)
-                .arg("--root")
-                .arg(&self.runc_root)
-                .args(["create", "--bundle"])
-                .arg(&dir)
-                .arg(&container_id)
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log_out))
-                .stderr(Stdio::from(log_err))
+        if let Err(err) = meta_written {
+            self.teardown_container_network(&meta).await;
+            let _ = Command::new("umount")
+                .args(["-l", &merged.to_string_lossy()])
                 .status()
-                .await
-                .with_context(|| format!("running {} create for {container_id}", self.runc_bin))?;
-            if !create_status.success() {
-                let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
-                self.teardown_container_network(&meta).await;
-                let _ = Command::new("umount")
-                    .args(["-l", &merged.to_string_lossy()])
-                    .status()
-                    .await;
-                let _ = fs::remove_dir_all(&dir);
-                return Err(anyhow!(
-                    "{} create failed for {container_id} (status {create_status}): {log_tail}",
-                    self.runc_bin
-                ));
-            }
-
-            let start_out = Command::new(&self.runc_bin)
-                .arg("--root")
-                .arg(&self.runc_root)
-                .args(["start", &container_id])
-                .output()
-                .await
-                .with_context(|| format!("running {} start for {container_id}", self.runc_bin))?;
-            if !start_out.status.success() {
-                let stderr = String::from_utf8_lossy(&start_out.stderr);
-                let _ = self.stop_and_remove(&container_id, 1).await;
-                return Err(anyhow!(
-                    "{} start failed for {container_id}: {stderr}",
-                    self.runc_bin
-                ));
-            }
+                .await;
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+        if let Err(err) = self
+            .launch_bundle(
+                spec,
+                &dir,
+                &container_id,
+                &container_ip,
+                &cgroup_path,
+                &netns,
+                process,
+            )
+            .await
+        {
+            let _ = self.stop_and_remove(&container_id, 1).await;
+            return Err(err);
         }
 
         info!(
@@ -1367,6 +1463,10 @@ impl ContainerRuntime for OciRuntime {
                 let Ok(mut f) = tokio::fs::File::open(&log_path).await else {
                     break;
                 };
+                // The log was rotated (truncated); continue from its new start.
+                if f.metadata().await.is_ok_and(|m| m.len() < pos) {
+                    pos = 0;
+                }
                 if f.seek(SeekFrom::Start(pos)).await.is_err() {
                     break;
                 }
@@ -1459,14 +1559,48 @@ impl ContainerRuntime for OciRuntime {
     }
 
     async fn prune_unused_images(&self, keep_images: &HashSet<String>) -> anyhow::Result<usize> {
-        let keep_keys: HashSet<String> = keep_images.iter().map(|i| Self::image_key(i)).collect();
+        let mut keep_keys: HashSet<String> =
+            keep_images.iter().map(|i| Self::image_key(i)).collect();
+        // Never remove the lower layer of a container that still exists, whatever its image.
+        if let Ok(entries) = fs::read_dir(self.root_dir.join("containers")) {
+            for entry in entries.flatten() {
+                if let Ok(raw) = fs::read_to_string(entry.path().join("meta.json"))
+                    && let Ok(meta) = serde_json::from_str::<ContainerMeta>(&raw)
+                {
+                    keep_keys.insert(Self::image_key(&meta.image));
+                }
+            }
+        }
         let mut removed = 0usize;
+        let mut kept_blobs: HashSet<String> = HashSet::new();
         let images_dir = self.root_dir.join("images");
         if let Ok(entries) = fs::read_dir(&images_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !keep_keys.contains(&name) && fs::remove_dir_all(entry.path()).is_ok() {
+                // `<key>.<uuid>.staging` is an unpack in progress; leave it unless abandoned.
+                if name.contains('.') && !is_older_than(&entry.path(), STALE_PULL_AGE) {
+                    continue;
+                }
+                if keep_keys.contains(&name) {
+                    if let Ok(raw) = fs::read(entry.path().join("blobs.json"))
+                        && let Ok(digests) = serde_json::from_slice::<Vec<String>>(&raw)
+                    {
+                        kept_blobs.extend(digests.into_iter().map(|d| d.replace(':', "_")));
+                    }
+                    continue;
+                }
+                if fs::remove_dir_all(entry.path()).is_ok() {
                     removed += 1;
+                }
+            }
+        }
+        // Layer blobs are only needed to unpack (or share layers with) a kept image. Recent
+        // files may belong to a pull that has not written its `blobs.json` yet.
+        if let Ok(entries) = fs::read_dir(self.root_dir.join("blobs")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !kept_blobs.contains(&name) && is_older_than(&entry.path(), STALE_PULL_AGE) {
+                    let _ = fs::remove_file(entry.path());
                 }
             }
         }
@@ -1502,6 +1636,8 @@ impl ContainerRuntime for OciRuntime {
         let mut removed = 0usize;
         for cid in candidates {
             if live_container_ids.contains(&cid) {
+                // `runc` hands the app `app.log` directly, so nothing else bounds its size.
+                cap_log_file(&self.container_dir(&cid).join("app.log"), MAX_LOG_BYTES);
                 continue;
             }
             if self.stop_and_remove(&cid, 1).await.is_ok() {
@@ -1549,6 +1685,37 @@ impl ContainerRuntime for OciRuntime {
             }
         }
         Ok(())
+    }
+}
+
+/// Unpacks and blob downloads younger than this are treated as in progress by image GC.
+const STALE_PULL_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// Size at which a container's `app.log` is rotated to `app.log.1`.
+const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+
+fn is_older_than(path: &Path, age: std::time::Duration) -> bool {
+    fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|elapsed| elapsed > age)
+}
+
+/// Copy-truncate rotation: keeps the newest part of the log in `<log>.1`, then truncates
+/// the live file in place. The container opened it with `O_APPEND`, so its next write
+/// lands at the new end of the file without restarting it.
+fn cap_log_file(path: &Path, max_bytes: u64) {
+    let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
+        return;
+    };
+    if len <= max_bytes {
+        return;
+    }
+    if let Ok((tail, _)) = read_log_tail(path, max_bytes / 4) {
+        let _ = fs::write(path.with_extension("log.1"), tail);
+    }
+    if let Ok(f) = OpenOptions::new().write(true).open(path) {
+        let _ = f.set_len(0);
     }
 }
 
@@ -1943,6 +2110,89 @@ mod tests {
         apply_oci_layer(&tar_path, &rootfs).unwrap();
         assert!(!rootfs.join("app/old.txt").exists());
         assert!(rootfs.join("app/keep.txt").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn image_gc_keeps_live_and_in_progress_images_and_their_blobs() {
+        let root = std::env::temp_dir().join(format!("oci-gc-test-{}", uuid::Uuid::new_v4()));
+        let rt = OciRuntime::new(&root, "runc").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let age = |p: &Path| {
+            File::options()
+                .append(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+
+        let image_dir = |image: &str, blobs: &[&str]| {
+            let dir = root.join("images").join(OciRuntime::image_key(image));
+            fs::create_dir_all(dir.join("rootfs")).unwrap();
+            fs::write(dir.join("blobs.json"), serde_json::to_vec(blobs).unwrap()).unwrap();
+            dir
+        };
+        let kept = image_dir("ecr/app:v2", &["sha256:shared", "sha256:v2"]);
+        let in_use = image_dir("ecr/app:v0", &["sha256:v0"]);
+        let unused = image_dir("ecr/app:v1", &["sha256:shared", "sha256:v1"]);
+        let staging = root.join("images").join("abc.123.staging");
+        fs::create_dir_all(&staging).unwrap();
+        for b in ["shared", "v0", "v1", "v2"] {
+            let p = root.join("blobs").join(format!("sha256_{b}"));
+            fs::write(&p, b).unwrap();
+            age(&p);
+        }
+        let fresh_blob = root.join("blobs").join("sha256_downloading");
+        fs::write(&fresh_blob, "x").unwrap();
+
+        // A container still runs on v0 even though no service references it anymore.
+        let cdir = root.join("containers").join("cluster-old");
+        fs::create_dir_all(&cdir).unwrap();
+        let meta = ContainerMeta {
+            container_id: "cluster-old".into(),
+            service_name: "app".into(),
+            image: "ecr/app:v0".into(),
+            container_ip: "10.88.0.9".into(),
+            bind_ip: "127.0.0.1".into(),
+            container_port: None,
+            host_port: None,
+            netns: "cl-old".into(),
+            veth_host: "vhold".into(),
+            cgroup_path: "/cluster/cluster-old".into(),
+        };
+        fs::write(cdir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        let keep: HashSet<String> = ["ecr/app:v2".to_string()].into();
+        assert_eq!(rt.prune_unused_images(&keep).await.unwrap(), 1);
+        assert!(kept.exists() && in_use.exists() && staging.exists());
+        assert!(!unused.exists());
+        let blob = |b: &str| root.join("blobs").join(format!("sha256_{b}")).exists();
+        assert!(blob("shared") && blob("v2") && blob("v0"));
+        assert!(!blob("v1"));
+        assert!(fresh_blob.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn caps_log_file_keeping_newest_lines() {
+        let tmp = std::env::temp_dir().join(format!("oci-cap-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("app.log");
+        let mut content = String::new();
+        for i in 0..1000 {
+            content.push_str(&format!("line-{i:04}\n"));
+        }
+        fs::write(&path, &content).unwrap();
+        cap_log_file(&path, 4096);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        let rotated = fs::read_to_string(tmp.join("app.log.1")).unwrap();
+        assert!(rotated.ends_with("line-0999\n"));
+        assert!(rotated.len() <= 1024);
+        // Under the cap: untouched.
+        fs::write(&path, "small\n").unwrap();
+        cap_log_file(&path, 4096);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "small\n");
         let _ = fs::remove_dir_all(&tmp);
     }
 

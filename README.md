@@ -20,8 +20,8 @@ node scripts/generate-architecture-diagram.mjs
 - **Sequential drain-before-SIGTERM**: Pingora removes draining backends before containers receive `SIGTERM`.
 - **Direct AWS Secrets Manager sync**: detects `VersionId` changes, injects secrets in memory only, and triggers rolling updates automatically.
 - **ECS-style per-app AWS IAM**: serves short-lived `sts:AssumeRole` credentials per container at `169.254.170.2:9444` while blocking EC2 IMDS (`169.254.169.254`) from containers.
-- **First-class rolling and blue-green deploys** with automatic rollback, `depends_on` ordering, and persisted crash/OOM log tails.
-- **At-most-once CronJobs** enforced by Postgres `UNIQUE (cron_job_name, scheduled_at)` with explicit IANA timezones, real exit-code tracking, and mandatory start/runtime timeouts.
+- **First-class rolling and blue-green deploys** with automatic rollback, `depends_on` ordering, and persisted crash/OOM log tails. Instances that never pass their health check fail after `deploy_timeout_seconds`, and a crash-looping generation is replaced with exponential backoff (5s doubling to 5 minutes) instead of on every tick.
+- **At-most-once CronJobs** enforced by Postgres `UNIQUE (cron_job_name, scheduled_at)` with explicit IANA timezones, standard Unix day-of-week numbering (`0`/`7` = Sunday), real exit-code tracking, and mandatory start/runtime timeouts. A schedule may restrict day-of-month or day-of-week, not both.
 
 ## Commands
 
@@ -59,6 +59,7 @@ Every node serves a read-only admin UI at `/ui` on its loopback admin port (`127
 - **Two auth modes (both secure):**
   - **Cloudflare Access (recommended):** bind `--admin-bind 127.0.0.1:9443`, enable `originRequest.access.required: true` in Cloudflare Tunnel, and set `CLUSTER_UI_CF_ACCESS_EMAIL` + `CLUSTER_UI_CF_ACCESS_AUD` on each node. Signing in through Cloudflare Access opens the dashboard directly with no second password and nothing stored in `localStorage`. Container `exec` and raw admin endpoints still strictly require `CLUSTER_ADMIN_TOKEN`.
   - **Bearer token fallback:** for direct Tailscale/SSH access without Cloudflare Access, sign in with `CLUSTER_ADMIN_TOKEN`. Without either auth method configured, the UI's data endpoints return `503`.
+- Without `CLUSTER_ADMIN_TOKEN`, the raw admin API (`exec`, `logs`, `metrics`, `secrets sync`, `cron run`) only answers loopback callers on the node itself.
 - **Never exposes secret or env values.** Services and cron jobs expose env keys, secret refs, and digests only, and log tails load on demand.
 - **Near-zero overhead:** ~60 KB of static assets compiled into the binary (`Cache-Control: no-store`), served from the agent's in-memory snapshot plus one aggregate Postgres query cached for 3 seconds, polling every 5 seconds only while the tab is visible.
 - The only write actions are `Run now` (cron) and `Sync` (secrets), each behind a confirmation.

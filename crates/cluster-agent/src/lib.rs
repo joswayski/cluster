@@ -28,6 +28,15 @@ pub struct DaemonOptions {
     pub axiom_dataset: Option<String>,
 }
 
+/// A ticker that waits a full period after a slow tick instead of firing the missed
+/// ticks back to back (tokio's default), so a long image pull or Postgres stall never
+/// turns into a burst of reconcile passes or queries.
+fn every(period: std::time::Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
 /// Starts the full single-binary node daemon:
 /// - Pingora 0.9.0 L7 edge & internal proxy on its dedicated thread
 /// - Per-container AWS ECS-style IAM credential broker
@@ -66,6 +75,9 @@ pub async fn run_daemon(
         runtime,
         secrets,
     ));
+    if let Err(err) = cron.recover_after_restart().await {
+        warn!(error = %err, "failed to recover cron runs interrupted by a restart");
+    }
 
     // 0. Ensure host container networking (e.g. `cluster0` bridge with `10.88.0.1`) exists
     //    before Pingora binds the internal service-discovery listener.
@@ -146,7 +158,7 @@ pub async fn run_daemon(
         let store = store.clone();
         let node_id = opts.agent_config.node_id.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            let mut interval = every(std::time::Duration::from_secs(5));
             loop {
                 interval.tick().await;
                 if let Err(err) = store.heartbeat_node(&node_id).await {
@@ -160,7 +172,7 @@ pub async fn run_daemon(
     {
         let agent = agent.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut interval = every(std::time::Duration::from_secs(60));
             loop {
                 interval.tick().await;
                 if let Ok(Some(holder)) = agent.store.lease_holder("leader").await
@@ -177,7 +189,7 @@ pub async fn run_daemon(
     {
         let cron = cron.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            let mut interval = every(std::time::Duration::from_secs(10));
             loop {
                 interval.tick().await;
                 if let Err(err) = cron.tick_at(Utc::now()).await {
@@ -191,7 +203,7 @@ pub async fn run_daemon(
     {
         let agent = agent.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            let mut interval = every(std::time::Duration::from_secs(6 * 3600));
             loop {
                 interval.tick().await;
                 match agent.prune_images_once().await {
@@ -205,7 +217,7 @@ pub async fn run_daemon(
 
     // 8. Main reconciliation loop (1s cadence, resilient to transient Postgres outages),
     // with clean SIGINT/SIGTERM handling so `systemctl stop` releases Postgres connections and exits 0.
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut interval = every(std::time::Duration::from_secs(1));
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 

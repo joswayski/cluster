@@ -46,10 +46,14 @@ impl CronRunner {
             if job.suspended {
                 continue;
             }
-            if let Some(scheduled_at) = due_tick_for_job(&job, now)
-                && self.try_launch_job(&job, scheduled_at).await?
-            {
-                started += 1;
+            let Some(scheduled_at) = due_tick_for_job(&job, now) else {
+                continue;
+            };
+            // One job's failure (e.g. a Postgres blip while reaping) must not skip the rest.
+            match self.try_launch_job(&job, scheduled_at, true).await {
+                Ok(true) => started += 1,
+                Ok(false) => {}
+                Err(err) => warn!(job = %job.name, error = %err, "cron job launch failed"),
             }
         }
         Ok(started)
@@ -62,13 +66,34 @@ impl CronRunner {
             .get_cron_job(job_name)
             .await?
             .ok_or_else(|| anyhow::anyhow!("cron job '{job_name}' not found"))?;
-        self.try_launch_job(&job, Utc::now()).await
+        self.try_launch_job(&job, Utc::now(), false).await
+    }
+
+    /// Cleans up after an agent restart: cron containers run under a `runc run` child of
+    /// the previous agent process, so nothing tracks them any more. Stops any that are
+    /// still running and fails their runs.
+    pub async fn recover_after_restart(&self) -> anyhow::Result<()> {
+        let runs = self.store.list_cron_runs(None, 200).await?;
+        for run in runs.iter().filter(|r| {
+            r.node_id == self.node_id
+                && matches!(r.status, CronRunStatus::Starting | CronRunStatus::Running)
+        }) {
+            if let Some(cid) = &run.container_id {
+                let _ = self.runtime.stop_and_remove(cid, 5).await;
+            }
+        }
+        let failed = self.store.fail_unfinished_cron_runs(&self.node_id).await?;
+        if failed > 0 {
+            warn!(failed, "failed cron runs interrupted by an agent restart");
+        }
+        Ok(())
     }
 
     async fn try_launch_job(
         &self,
         job: &CronJob,
         scheduled_at: DateTime<Utc>,
+        scheduled: bool,
     ) -> anyhow::Result<bool> {
         let active = self.store.active_cron_runs(&job.name).await?;
 
@@ -83,7 +108,10 @@ impl CronRunner {
             };
             if elapsed > limit {
                 warn!(job = %job.name, run_id = run.id, "cron run exceeded timeout; reaping");
-                if let Some(cid) = &run.container_id {
+                // A run on another node is stopped by that node, which watches its status.
+                if run.node_id == self.node_id
+                    && let Some(cid) = &run.container_id
+                {
                     let _ = self.runtime.stop_and_remove(cid, 5).await;
                 }
                 self.store
@@ -107,7 +135,9 @@ impl CronRunner {
                 }
                 ConcurrencyPolicy::Replace => {
                     for run in still_active {
-                        if let Some(cid) = &run.container_id {
+                        if run.node_id == self.node_id
+                            && let Some(cid) = &run.container_id
+                        {
                             let _ = self.runtime.stop_and_remove(cid, 5).await;
                         }
                         self.store
@@ -127,7 +157,13 @@ impl CronRunner {
         let forbid_concurrent = job.concurrency_policy == ConcurrencyPolicy::Forbid;
         let Some(run) = self
             .store
-            .claim_cron_run_with_policy(&job.name, scheduled_at, &self.node_id, forbid_concurrent)
+            .claim_cron_run_with_policy(
+                &job.name,
+                scheduled_at,
+                &self.node_id,
+                forbid_concurrent,
+                scheduled,
+            )
             .await?
         else {
             // Another node won the unique Postgres lock or an active run blocked `Forbid`.
@@ -220,7 +256,18 @@ async fn execute_claimed_run(
         .await;
 
     let started_at = std::time::Instant::now();
+    let mut polls: u32 = 0;
     loop {
+        polls = polls.wrapping_add(1);
+        // Every ~5s, stop if another node already ended this run (Replace policy or reaping).
+        if polls % 10 == 0
+            && let Ok(Some(status)) = store.cron_run_status(run_id).await
+            && !matches!(status, CronRunStatus::Starting | CronRunStatus::Running)
+        {
+            info!(job = %job.name, run_id, status = status.as_str(), "cron run ended elsewhere; stopping container");
+            let _ = runtime.stop_and_remove(&started.container_id, 5).await;
+            return;
+        }
         if started_at.elapsed() >= max_runtime {
             let tail = runtime.tail_logs(&started.container_id, 50).await.ok();
             let _ = runtime.stop_and_remove(&started.container_id, 5).await;
@@ -281,35 +328,26 @@ pub fn due_tick_for_job(job: &CronJob, now: DateTime<Utc>) -> Option<DateTime<Ut
     let tz = Tz::from_str(&job.timezone).ok()?;
     let now_tz = now.with_timezone(&tz);
 
-    // Search backwards from `last_scheduled_at` (or 1 minute before `now` if never scheduled).
+    // A tick older than this window can never fire, so only search inside it: Skip fires
+    // within 60 seconds of the scheduled minute, RunLatest within the starting deadline.
+    // Bounding the search keeps a job that was suspended or idle for days from scanning
+    // (and capping out on) every missed tick.
+    let window = match job.missed_policy {
+        MissedPolicy::Skip => Duration::seconds(60),
+        MissedPolicy::RunLatest => Duration::seconds(i64::from(job.starting_deadline_seconds)),
+    };
+    let earliest = now - window - Duration::seconds(1);
     let lookback_start = job
         .last_scheduled_at
-        .unwrap_or_else(|| now - Duration::seconds(65))
+        .map_or(earliest, |last| last.max(earliest))
         .with_timezone(&tz);
 
-    let mut due: Vec<DateTime<Utc>> = Vec::new();
-    for tick in schedule.after(&lookback_start) {
-        if tick > now_tz {
-            break;
-        }
-        due.push(tick.with_timezone(&Utc));
-        if due.len() >= 100 {
-            break;
-        }
-    }
-
-    let latest = *due.last()?;
-    let lateness = now - latest;
-    match job.missed_policy {
-        MissedPolicy::Skip => {
-            // Only fire if we are within 60 seconds of the scheduled minute.
-            (lateness <= Duration::seconds(60)).then_some(latest)
-        }
-        MissedPolicy::RunLatest => {
-            let deadline = Duration::seconds(i64::from(job.starting_deadline_seconds));
-            (lateness <= deadline).then_some(latest)
-        }
-    }
+    let latest = schedule
+        .after(&lookback_start)
+        .take_while(|tick| *tick <= now_tz)
+        .last()?
+        .with_timezone(&Utc);
+    (now - latest <= window).then_some(latest)
 }
 
 #[cfg(test)]
@@ -355,6 +393,35 @@ mod tests {
         job.missed_policy = MissedPolicy::RunLatest;
         assert_eq!(
             due_tick_for_job(&job, late),
+            Some(Utc.with_ymd_and_hms(2026, 1, 15, 7, 0, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn every_minute_job_resumes_after_long_suspension() {
+        let job = CronJob {
+            name: "minutely".into(),
+            schedule: "* * * * *".into(),
+            timezone: "UTC".into(),
+            image: "img:1".into(),
+            command: vec![],
+            env: BTreeMap::new(),
+            secret_refs: vec![],
+            iam_role_arn: None,
+            memory_mb: 256,
+            concurrency_policy: ConcurrencyPolicy::Forbid,
+            missed_policy: MissedPolicy::Skip,
+            starting_deadline_seconds: 300,
+            start_timeout_seconds: 60,
+            max_runtime_seconds: 900,
+            suspended: false,
+            // Last ran a week ago: far more than 100 missed ticks.
+            last_scheduled_at: Some(Utc.with_ymd_and_hms(2026, 1, 8, 7, 0, 0).unwrap()),
+            updated_at: Utc::now(),
+        };
+        let now = Utc.with_ymd_and_hms(2026, 1, 15, 7, 0, 20).unwrap();
+        assert_eq!(
+            due_tick_for_job(&job, now),
             Some(Utc.with_ymd_and_hms(2026, 1, 15, 7, 0, 0).unwrap())
         );
     }

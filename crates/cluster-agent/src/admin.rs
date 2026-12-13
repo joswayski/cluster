@@ -88,9 +88,20 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-pub(crate) fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Result<(), StatusCode> {
+/// Requires the bearer `CLUSTER_ADMIN_TOKEN`. Without a configured token, only loopback
+/// callers are allowed: the admin port binds every interface, so an unset token must not
+/// open `exec` and secret syncs to the whole VPC.
+pub(crate) fn check_auth(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    expected: &Option<String>,
+) -> Result<(), StatusCode> {
     let Some(token) = expected else {
-        return Ok(());
+        return if peer_ip.is_some_and(|ip| ip.is_loopback()) {
+            Ok(())
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        };
     };
     let provided = headers
         .get("authorization")
@@ -128,7 +139,7 @@ fn authorize_ui_request(
     cf_access: &Option<CfAccessConfig>,
     now_unix: i64,
 ) -> Result<(), StatusCode> {
-    if auth_token.is_some() && check_auth(headers, auth_token).is_ok() {
+    if auth_token.is_some() && check_auth(peer_ip, headers, auth_token).is_ok() {
         return Ok(());
     }
     if let Some(cfg) = cf_access {
@@ -255,6 +266,19 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Authorizes the two write actions the UI offers (`secrets/sync`, `cron/run`): the
+/// bearer token or Cloudflare Access, or loopback only when neither is configured.
+fn check_action_auth(
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+    st: &AdminState,
+) -> Result<(), StatusCode> {
+    if st.auth_token.is_none() && st.cf_access.is_none() {
+        return check_auth(Some(peer_ip), headers, &None);
+    }
+    check_ui_auth(Some(peer_ip), headers, st)
+}
+
 async fn handle_healthz(State(st): State<AdminState>) -> impl IntoResponse {
     let rev = st.agent.routing_table.load().revision;
     axum::Json(json!({
@@ -267,19 +291,21 @@ async fn handle_healthz(State(st): State<AdminState>) -> impl IntoResponse {
 
 async fn handle_metrics(
     State(st): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
-    check_auth(&headers, &st.auth_token)?;
+    check_auth(Some(peer.ip()), &headers, &st.auth_token)?;
     Ok(axum::Json(st.metrics.snapshot()))
 }
 
 async fn handle_logs(
     State(st): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(instance_id): Path<String>,
     Query(q): Query<LogsQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    check_auth(&headers, &st.auth_token)?;
+    check_auth(Some(peer.ip()), &headers, &st.auth_token)?;
     let inst = st
         .agent
         .store
@@ -309,21 +335,20 @@ pub(crate) async fn local_logs(
 
 async fn handle_exec(
     State(st): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(instance_id): Path<String>,
     Query(q): Query<ExecQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, StatusCode> {
-    check_auth(&headers, &st.auth_token)?;
-    let instances = st
+    check_auth(Some(peer.ip()), &headers, &st.auth_token)?;
+    let inst = st
         .agent
         .store
-        .list_instances(None, true)
+        .get_instance(&instance_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let inst = instances
-        .into_iter()
-        .find(|i| i.id == instance_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .filter(|i| i.status.is_live() && i.node_id == st.agent.config.node_id)
         .ok_or(StatusCode::NOT_FOUND)?;
     let cid = inst.container_id.ok_or(StatusCode::CONFLICT)?;
     let cmd: Vec<String> = serde_json::from_str(&q.cmd)
@@ -398,9 +423,7 @@ async fn handle_secrets_sync(
     headers: HeaderMap,
     Query(q): Query<SyncSecretsQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    if st.auth_token.is_some() || st.cf_access.is_some() {
-        check_ui_auth(Some(peer.ip()), &headers, &st)?;
-    }
+    check_action_auth(peer.ip(), &headers, &st)?;
     let updated = st
         .agent
         .sync_secrets_once(q.service.as_deref())
@@ -415,9 +438,7 @@ async fn handle_cron_run(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    if st.auth_token.is_some() || st.cf_access.is_some() {
-        check_ui_auth(Some(peer.ip()), &headers, &st)?;
-    }
+    check_action_auth(peer.ip(), &headers, &st)?;
     let started = st
         .cron
         .run_now(&name)
@@ -624,6 +645,21 @@ mod tests {
                 now
             ),
             Ok(())
+        );
+
+        // Without a configured token, raw admin endpoints (exec, logs) accept loopback only.
+        let empty = HeaderMap::new();
+        assert_eq!(
+            check_auth(Some("127.0.0.1".parse().unwrap()), &empty, &None),
+            Ok(())
+        );
+        assert_eq!(
+            check_auth(Some("10.20.0.245".parse().unwrap()), &bearer_hdrs, &None),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            check_auth(Some("127.0.0.1".parse().unwrap()), &empty, &token),
+            Err(StatusCode::UNAUTHORIZED)
         );
     }
 }

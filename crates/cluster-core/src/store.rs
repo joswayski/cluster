@@ -858,6 +858,21 @@ impl Store {
             .ok_or_else(|| anyhow!("service '{name}' not found"))?;
         let current = Slot::parse(&row.get::<String, _>("active_slot")).unwrap_or(Slot::Blue);
         let next = current.other();
+        // Flipping traffic to a slot with no healthy instances would 503 every request
+        // until replacements boot, so refuse it.
+        let healthy_in_next: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM instances WHERE service_name = $1 AND slot = $2 AND status = 'healthy'",
+        )
+        .bind(name)
+        .bind(next.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        if healthy_in_next == 0 {
+            return Err(anyhow!(
+                "service '{name}' has no healthy instances in slot '{}' to promote",
+                next.as_str()
+            ));
+        }
         let (blue_w, green_w): (i16, i16) = match next {
             Slot::Blue => (100, 0),
             Slot::Green => (0, 100),
@@ -1119,6 +1134,35 @@ impl Store {
         Ok(())
     }
 
+    /// Counts failed instances of one service generation within `window` and returns the
+    /// count with the seconds since the latest failure (both from the Postgres clock).
+    /// Failures caused by losing a node are not the workload's fault and are excluded.
+    pub async fn recent_instance_failures(
+        &self,
+        service_name: &str,
+        generation: i64,
+        window: Duration,
+    ) -> anyhow::Result<(i64, Option<f64>)> {
+        let row = sqlx::query(
+            r#"
+            SELECT count(*) AS failures,
+                   EXTRACT(EPOCH FROM now() - max(updated_at))::float8 AS since_last
+            FROM instances
+            WHERE service_name = $1
+              AND generation = $2
+              AND status = 'failed'
+              AND exit_reason IS DISTINCT FROM 'node_offline'
+              AND updated_at > now() - ($3::bigint * interval '1 millisecond')
+            "#,
+        )
+        .bind(service_name)
+        .bind(generation)
+        .bind(window.num_milliseconds().max(1))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((row.get("failures"), row.get("since_last")))
+    }
+
     pub async fn list_instances(
         &self,
         service_name: Option<&str>,
@@ -1322,19 +1366,22 @@ impl Store {
         scheduled_at: DateTime<Utc>,
         node_id: &str,
     ) -> anyhow::Result<Option<CronRun>> {
-        self.claim_cron_run_with_policy(cron_job_name, scheduled_at, node_id, false)
+        self.claim_cron_run_with_policy(cron_job_name, scheduled_at, node_id, false, true)
             .await
     }
 
     /// Atomically claims a cron run while holding a `FOR UPDATE` row lock on `cron_jobs`.
     /// When `forbid_concurrent` is true, rejects the claim inside the same transaction if
     /// any `starting` or `running` run already exists (preventing manual vs scheduled races).
+    /// Manual runs pass `advance_schedule = false` so they never move `last_scheduled_at`
+    /// past a scheduled tick that has not been claimed yet.
     pub async fn claim_cron_run_with_policy(
         &self,
         cron_job_name: &str,
         scheduled_at: DateTime<Utc>,
         node_id: &str,
         forbid_concurrent: bool,
+        advance_schedule: bool,
     ) -> anyhow::Result<Option<CronRun>> {
         let mut tx = self.pool.begin().await?;
         let locked = sqlx::query("SELECT name FROM cron_jobs WHERE name = $1 FOR UPDATE")
@@ -1370,7 +1417,7 @@ impl Store {
         .bind(node_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if row.is_some() {
+        if row.is_some() && advance_schedule {
             sqlx::query(
                 "UPDATE cron_jobs SET last_scheduled_at = GREATEST(COALESCE(last_scheduled_at, $2), $2) WHERE name = $1",
             )
@@ -1393,12 +1440,34 @@ impl Store {
         rows.into_iter().map(row_to_cron_run).collect()
     }
 
+    /// Fails every unfinished cron run owned by `node_id`. Called when a node agent starts:
+    /// its previous process can no longer track those runs, so they would otherwise stay
+    /// `running` until a later tick of the same job reaps them.
+    pub async fn fail_unfinished_cron_runs(&self, node_id: &str) -> anyhow::Result<u64> {
+        let res = sqlx::query(
+            "UPDATE cron_runs SET status = 'failed', log_tail = COALESCE(log_tail, 'node agent restarted during this run'), finished_at = now() WHERE node_id = $1 AND status IN ('starting', 'running')",
+        )
+        .bind(node_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn cron_run_status(&self, run_id: i64) -> anyhow::Result<Option<CronRunStatus>> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM cron_runs WHERE id = $1")
+                .bind(run_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(status.as_deref().and_then(CronRunStatus::parse))
+    }
+
     pub async fn update_cron_run_started(
         &self,
         run_id: i64,
         container_id: &str,
     ) -> anyhow::Result<()> {
-        sqlx::query("UPDATE cron_runs SET container_id = $2, status = 'running' WHERE id = $1")
+        sqlx::query("UPDATE cron_runs SET container_id = $2, status = 'running' WHERE id = $1 AND status = 'starting'")
             .bind(run_id)
             .bind(container_id)
             .execute(&self.pool)
@@ -1406,6 +1475,8 @@ impl Store {
         Ok(())
     }
 
+    /// Records a run's outcome. The first terminal status wins, so a run that was already
+    /// reaped (timed out or replaced) keeps that outcome when its container exits later.
     pub async fn finish_cron_run(
         &self,
         run_id: i64,
@@ -1414,7 +1485,7 @@ impl Store {
         log_tail: Option<&str>,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "UPDATE cron_runs SET status = $2, exit_code = $3, log_tail = $4, finished_at = now() WHERE id = $1",
+            "UPDATE cron_runs SET status = $2, exit_code = $3, log_tail = $4, finished_at = now() WHERE id = $1 AND status IN ('starting', 'running')",
         )
         .bind(run_id)
         .bind(status.as_str())

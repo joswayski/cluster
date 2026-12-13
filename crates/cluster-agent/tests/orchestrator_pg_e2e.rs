@@ -5,7 +5,8 @@ use cluster_agent::iam::LocalIamBroker;
 use cluster_agent::reconciler::{Agent, AgentConfig};
 use cluster_agent::secrets::MemorySecretsProvider;
 use cluster_core::{
-    ClusterManifest, DeployStrategy, DeploymentStatus, InstanceStatus, NodeStatus, Slot, Store,
+    ClusterManifest, CronRunStatus, DeployStrategy, DeploymentStatus, InstanceStatus, NodeStatus,
+    Slot, Store,
 };
 use cluster_proxy::RoutingTable;
 use cluster_runtime::MemoryRuntime;
@@ -545,5 +546,85 @@ CLEANUP_TOKEN = "cron-env-value-must-not-leak"
             .unwrap()
             .status,
         InstanceStatus::Draining
+    );
+
+    // 11. Promoting a slot with no healthy instances is refused instead of blackholing traffic.
+    let err = store.promote_blue_green("caper-web").await.unwrap_err();
+    assert!(err.to_string().contains("no healthy instances"), "{err}");
+    assert_eq!(
+        store
+            .get_service("caper-web")
+            .await
+            .unwrap()
+            .unwrap()
+            .active_slot,
+        Slot::Green
+    );
+
+    // 12. A manual run never moves the schedule, and a reaped run keeps its outcome when
+    //     its container exits later.
+    let before = store
+        .get_cron_job("cleanup")
+        .await
+        .unwrap()
+        .unwrap()
+        .last_scheduled_at;
+    let manual = store
+        .claim_cron_run_with_policy("cleanup", Utc::now(), "node-2", false, false)
+        .await
+        .unwrap()
+        .expect("manual run claimed");
+    assert_eq!(
+        store
+            .get_cron_job("cleanup")
+            .await
+            .unwrap()
+            .unwrap()
+            .last_scheduled_at,
+        before
+    );
+    store
+        .finish_cron_run(manual.id, CronRunStatus::TimedOut, None, Some("reaped"))
+        .await
+        .unwrap();
+    store
+        .finish_cron_run(manual.id, CronRunStatus::Succeeded, Some(0), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.cron_run_status(manual.id).await.unwrap(),
+        Some(CronRunStatus::TimedOut)
+    );
+
+    // 13. A crash-looping service with no image to roll back to is replaced with backoff,
+    //     not on every tick.
+    rt2.mark_image_oom("ecr/crashy:v1");
+    let crashy = ClusterManifest::parse_toml(
+        r#"
+[services.crashy]
+image = "ecr/crashy:v1"
+replicas = 1
+drain_seconds = 0
+"#,
+    )
+    .unwrap();
+    store
+        .apply_service("crashy", &crashy.services["crashy"])
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        agent1.reconcile_once().await.unwrap();
+        agent2.reconcile_once().await.unwrap();
+    }
+    let crashy_failed = store
+        .list_instances(Some("crashy"), false)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.status == InstanceStatus::Failed)
+        .count();
+    assert_eq!(
+        crashy_failed, 2,
+        "first crash is replaced at once, the second waits for backoff"
     );
 }

@@ -187,9 +187,13 @@ impl RoutingTable {
                     }
                 }
                 MatchType::Prefix => {
-                    if route.path == "/"
+                    // `/api` matches `/api` and `/api/...` but not `/apix`.
+                    let prefix = route.path.trim_end_matches('/');
+                    if prefix.is_empty()
                         || path == route.path
-                        || path.starts_with(&format!("{}/", route.path.trim_end_matches('/')))
+                        || path
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
                     {
                         return Some(route);
                     }
@@ -319,9 +323,16 @@ impl RoutingTable {
 }
 
 pub fn normalize_host(host: &str) -> String {
-    let trimmed = host.trim().to_ascii_lowercase();
+    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    // `[::1]:8080` keeps its brackets; only a single trailing `:port` is a port.
+    if trimmed.starts_with('[') {
+        return match trimmed.find(']') {
+            Some(end) => trimmed[..=end].to_string(),
+            None => trimmed,
+        };
+    }
     match trimmed.split_once(':') {
-        Some((h, _port)) => h.to_string(),
+        Some((h, _port)) => h.trim_end_matches('.').to_string(),
         None => trimmed,
     }
 }
@@ -351,6 +362,12 @@ impl EjectionTracker {
 
     pub fn record_failure(&self, instance_id: &str) {
         let mut map = self.entries.lock().unwrap();
+        // Instances that failed a few times and then disappeared (drained, crashed) never
+        // record a success, so prune expired entries before the map can grow unbounded.
+        if map.len() >= 1024 {
+            let now = Instant::now();
+            map.retain(|_, e| e.ejected_until.is_some_and(|until| until > now));
+        }
         let entry = map.entry(instance_id.to_string()).or_insert(EjectionEntry {
             consecutive_failures: 0,
             ejected_until: None,
@@ -363,7 +380,9 @@ impl EjectionTracker {
 
     pub fn record_success(&self, instance_id: &str) {
         let mut map = self.entries.lock().unwrap();
-        map.remove(instance_id);
+        if !map.is_empty() {
+            map.remove(instance_id);
+        }
     }
 
     pub fn is_ejected(&self, instance_id: &str) -> bool {
@@ -628,6 +647,16 @@ mod tests {
             .unwrap();
         assert_eq!(fqdn.service_name, "caper-api");
         assert_eq!(fqdn.endpoint.instance_id, "api-local");
+
+        // Prefix `/api` must not capture `/apix`, which falls through to `/`.
+        let not_api = table
+            .select_backend("caper.chat", "/apix", None, &ej, &empty)
+            .unwrap();
+        assert_eq!(not_api.service_name, "caper-web");
+        let api_root = table
+            .select_backend("caper.chat.", "/api", None, &ej, &empty)
+            .unwrap();
+        assert_eq!(api_root.service_name, "caper-api");
 
         // Spoofed X-Cluster-Slot: green on a blue-only service falls back to blue instead of 503
         let fallback = table

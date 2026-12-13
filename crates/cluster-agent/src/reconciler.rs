@@ -109,6 +109,40 @@ pub struct Agent {
     last_orphan_sweep: Mutex<Option<Instant>>,
     last_stale_node_check: Mutex<Option<Instant>>,
     instance_iam_tokens: Mutex<HashMap<String, String>>,
+    image_pulls: Mutex<HashMap<String, PullReceiver>>,
+}
+
+type PullReceiver = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+/// How long a reconcile tick waits on an image pull before moving on. Cached images
+/// finish well within it, so starting them never costs an extra tick.
+const PULL_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Failed instances within this window slow down rescheduling of the same generation.
+const CRASH_WINDOW_SECS: i64 = 600;
+const CRASH_BACKOFF_BASE_SECS: f64 = 5.0;
+const CRASH_BACKOFF_MAX_SECS: f64 = 300.0;
+
+enum StartOutcome {
+    /// The container is running (healthy or still being probed).
+    Live(String),
+    /// The image is still being pulled; check again next tick.
+    Pending,
+    /// The instance ended (failed here, or drained/failed elsewhere mid-start) and its
+    /// container was cleaned up.
+    Failed,
+}
+
+/// Seconds to keep waiting before replacing a crashed generation again. A single crash
+/// is replaced at once; from the second failure the wait starts at 5s and doubles per
+/// failure up to 5 minutes. `None` when no wait is needed.
+fn crash_backoff_remaining(failures: i64, since_last_secs: Option<f64>) -> Option<f64> {
+    if failures <= 1 {
+        return None;
+    }
+    let exponent = (failures - 2).min(16) as i32;
+    let delay = (CRASH_BACKOFF_BASE_SECS * 2f64.powi(exponent)).min(CRASH_BACKOFF_MAX_SECS);
+    let remaining = delay - since_last_secs.unwrap_or(0.0);
+    (remaining > 0.0).then_some(remaining)
 }
 
 impl Agent {
@@ -154,7 +188,40 @@ impl Agent {
             last_orphan_sweep: Mutex::new(None),
             last_stale_node_check: Mutex::new(None),
             instance_iam_tokens: Mutex::new(HashMap::new()),
+            image_pulls: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Pulls `image` in a background task so a slow registry never stalls the reconcile
+    /// loop (health checks, drains, and leader duties for every other instance).
+    /// Returns `None` while the pull is still running, then its result once.
+    async fn poll_image_pull(&self, image: &str) -> Option<Result<(), String>> {
+        let mut rx = {
+            let mut pulls = self.image_pulls.lock().unwrap();
+            pulls
+                .entry(image.to_string())
+                .or_insert_with(|| {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    let runtime = self.runtime.clone();
+                    let image = image.to_string();
+                    tokio::spawn(async move {
+                        let res = runtime
+                            .pull_image(&image)
+                            .await
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(Some(res));
+                    });
+                    rx
+                })
+                .clone()
+        };
+        let result = match tokio::time::timeout(PULL_WAIT, rx.wait_for(Option::is_some)).await {
+            Err(_still_pulling) => return None,
+            Ok(Ok(done)) => done.clone().unwrap_or(Ok(())),
+            Ok(Err(_)) => Err("image pull task stopped unexpectedly".to_string()),
+        };
+        self.image_pulls.lock().unwrap().remove(image);
+        Some(result)
     }
 
     /// Returns the most recently loaded in-memory snapshot without hitting disk or Postgres.
@@ -263,6 +330,7 @@ impl Agent {
     ) -> anyhow::Result<Vec<String>> {
         let services = self.store.list_services().await?;
         let mut updated = Vec::new();
+        let mut first_error = None;
         for svc in services {
             if let Some(target) = only_service
                 && svc.name != target
@@ -273,40 +341,53 @@ impl Agent {
                 continue;
             }
             // One unreadable secret must not block rotation for every other service.
-            let digest = match self.secrets.compute_digest(&svc.secret_refs).await {
-                Ok(d) => d,
-                Err(err) if only_service.is_none() => {
-                    warn!(service = %svc.name, error = %err, "skipping secrets check for service");
+            let changed = match self.secrets.compute_digest(&svc.secret_refs).await {
+                Ok(digest) => self
+                    .store
+                    .update_service_secrets_digest(&svc.name, &digest)
+                    .await
+                    .map(|changed| changed.then_some(digest)),
+                Err(err) => Err(err),
+            };
+            let digest = match changed {
+                Ok(Some(digest)) => digest,
+                Ok(None) => continue,
+                Err(err) => {
+                    warn!(service = %svc.name, error = %err, "secrets sync failed for service");
+                    first_error.get_or_insert(err.context(format!("service '{}'", svc.name)));
                     continue;
                 }
-                Err(err) => return Err(err),
             };
-            if self
+            info!(service = %svc.name, digest = %digest, "secret version changed; triggering rolling update");
+            let _ = self
                 .store
-                .update_service_secrets_digest(&svc.name, &digest)
-                .await?
-            {
-                info!(service = %svc.name, digest = %digest, "secret version changed; triggering rolling update");
-                let _ = self
-                    .store
-                    .record_event(
-                        "secret.synced",
-                        Some(&svc.name),
-                        Some(&self.config.node_id),
-                        None,
-                        &format!("Secrets digest updated to {digest}; rolling update scheduled"),
-                        json!({ "secrets_digest": digest }),
-                    )
-                    .await;
-                updated.push(svc.name);
-            }
+                .record_event(
+                    "secret.synced",
+                    Some(&svc.name),
+                    Some(&self.config.node_id),
+                    None,
+                    &format!("Secrets digest updated to {digest}; rolling update scheduled"),
+                    json!({ "secrets_digest": digest }),
+                )
+                .await;
+            updated.push(svc.name);
         }
-        Ok(updated)
+        match first_error {
+            Some(err) if updated.is_empty() => Err(err),
+            _ => Ok(updated),
+        }
     }
 
     pub async fn prune_images_once(&self) -> anyhow::Result<usize> {
         let services = self.store.list_services().await?;
-        let mut keep = HashSet::new();
+        // Cron images run for minutes a day; keeping them avoids a full re-pull every run.
+        let mut keep: HashSet<String> = self
+            .store
+            .list_cron_jobs()
+            .await?
+            .into_iter()
+            .map(|job| job.image)
+            .collect();
         for svc in services {
             keep.insert(svc.image);
             if let Some(prev) = svc.previous_image {
@@ -479,9 +560,12 @@ impl Agent {
             && dep.status == DeploymentStatus::InProgress
         {
             let recent_all = self.store.list_instances(Some(&svc.name), false).await?;
-            let failed_for_gen = recent_all
-                .iter()
-                .find(|i| i.generation == dep.generation && i.status == InstanceStatus::Failed);
+            // Losing a node is not the new image's fault, so it never triggers a rollback.
+            let failed_for_gen = recent_all.iter().find(|i| {
+                i.generation == dep.generation
+                    && i.status == InstanceStatus::Failed
+                    && i.exit_reason.as_deref() != Some("node_offline")
+            });
             let timed_out = Utc::now() - dep.created_at
                 > Duration::seconds(i64::from(svc.deploy_timeout_seconds));
 
@@ -541,7 +625,24 @@ impl Agent {
 
         // 1. Scale up / surge missing desired replicas.
         let missing = svc.replicas - (desired_healthy_count + desired_starting_count);
-        if missing > 0 {
+        // A crash-looping generation would otherwise be replaced every tick, hammering the
+        // registry, network setup, and Postgres with no chance of recovery.
+        let backoff = if missing > 0 {
+            let (failures, since_last) = self
+                .store
+                .recent_instance_failures(
+                    &svc.name,
+                    svc.desired_generation,
+                    Duration::seconds(CRASH_WINDOW_SECS),
+                )
+                .await?;
+            crash_backoff_remaining(failures, since_last)
+        } else {
+            None
+        };
+        if let Some(wait) = backoff {
+            tracing::debug!(service = %svc.name, wait_secs = wait, "delaying replacement of crashing instances");
+        } else if missing > 0 {
             // Rolling updates surge one instance at a time when existing healthy replicas serve traffic.
             let surge_limit =
                 if svc.strategy == DeployStrategy::Rolling && desired_starting_count > 0 {
@@ -730,15 +831,22 @@ impl Agent {
 
             match inst.status {
                 InstanceStatus::Starting => {
-                    mutated = true;
-                    if let Some(cid) = self
+                    match self
                         .reconcile_starting_instance(svc, inst, &snapshot.services)
                         .await?
                     {
-                        live_cids.insert(cid);
-                    } else if let Some(cid) = &inst.container_id {
-                        live_cids.remove(cid);
-                        instance_ended = true;
+                        StartOutcome::Live(cid) => {
+                            mutated = true;
+                            live_cids.insert(cid);
+                        }
+                        StartOutcome::Pending => {}
+                        StartOutcome::Failed => {
+                            mutated = true;
+                            instance_ended = true;
+                            if let Some(cid) = &inst.container_id {
+                                live_cids.remove(cid);
+                            }
+                        }
                     }
                 }
                 InstanceStatus::Healthy => {
@@ -773,39 +881,57 @@ impl Agent {
             }
             due
         };
-        if should_sweep
-            && let Ok(pruned) = self.runtime.cleanup_orphans(&live_cids).await
-            && pruned > 0
-        {
-            info!(pruned, "cleaned up orphaned/stopped local containers");
+        if should_sweep {
+            if let Ok(pruned) = self.runtime.cleanup_orphans(&live_cids).await
+                && pruned > 0
+            {
+                info!(pruned, "cleaned up orphaned/stopped local containers");
+            }
+            // Instances the leader failed while this node was unreachable never pass through
+            // this node's stop path, so drop their credential grants here.
+            let live_ids: HashSet<&str> = snapshot
+                .instances
+                .iter()
+                .filter(|i| i.node_id == self.config.node_id && i.status.is_live())
+                .map(|i| i.id.as_str())
+                .collect();
+            self.instance_iam_tokens
+                .lock()
+                .unwrap()
+                .retain(|id, _| live_ids.contains(id.as_str()));
+            self.iam.retain_instances(|id| live_ids.contains(id));
         }
         Ok(mutated)
     }
 
-    /// Reconciles a `Starting` instance. Returns `Some(container_id)` if the container
-    /// remains live on this node, or `None` if it failed and was cleaned up.
+    /// Reconciles a `Starting` instance: pulls its image in the background, starts the
+    /// container, then probes it until healthy or until `deploy_timeout_seconds` passes.
     async fn reconcile_starting_instance(
         &self,
         svc: &Service,
         inst: &Instance,
         all_services: &[Service],
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<StartOutcome> {
         // Step A: Start container if not created yet.
         let (container_id, host_port) = match &inst.container_id {
             Some(cid) => (cid.clone(), inst.host_port),
             None => {
-                if let Err(err) = self.runtime.pull_image(&inst.image).await {
-                    error!(service = %svc.name, instance = %inst.id, error = %err, "image pull failed");
-                    self.store
-                        .finish_instance(
-                            &inst.id,
-                            InstanceStatus::Failed,
-                            Some("image_pull_failed"),
-                            None,
-                            Some(&err.to_string()),
-                        )
-                        .await?;
-                    return Ok(None);
+                match self.poll_image_pull(&inst.image).await {
+                    None => return Ok(StartOutcome::Pending),
+                    Some(Ok(())) => {}
+                    Some(Err(err)) => {
+                        error!(service = %svc.name, instance = %inst.id, error = %err, "image pull failed");
+                        self.store
+                            .finish_instance(
+                                &inst.id,
+                                InstanceStatus::Failed,
+                                Some("image_pull_failed"),
+                                None,
+                                Some(&err),
+                            )
+                            .await?;
+                        return Ok(StartOutcome::Failed);
+                    }
                 }
 
                 // Auto-inject cluster-wide service discovery defaults first (`CLUSTER_SERVICE_<NAME>_URL`
@@ -831,7 +957,7 @@ impl Agent {
                                     Some(&err.to_string()),
                                 )
                                 .await?;
-                            return Ok(None);
+                            return Ok(StartOutcome::Failed);
                         }
                     }
                 }
@@ -910,7 +1036,7 @@ impl Agent {
                             info!(service = %svc.name, instance = %inst.id, "instance ended while starting; removing its container");
                             let _ = self.runtime.stop_and_remove(&started.container_id, 1).await;
                             self.cleanup_instance_local_state(&inst.id);
-                            return Ok(None);
+                            return Ok(StartOutcome::Failed);
                         }
                         (started.container_id, started.host_port)
                     }
@@ -925,7 +1051,7 @@ impl Agent {
                                 Some(&err.to_string()),
                             )
                             .await?;
-                        return Ok(None);
+                        return Ok(StartOutcome::Failed);
                     }
                 }
             }
@@ -939,37 +1065,18 @@ impl Agent {
             } else {
                 "exit_code"
             };
-            let tail = self.runtime.tail_logs(&container_id, 50).await.ok();
-            let _ = self.runtime.stop_and_remove(&container_id, 1).await;
-            self.cleanup_instance_local_state(&inst.id);
-            self.store
-                .finish_instance(
-                    &inst.id,
-                    InstanceStatus::Failed,
-                    Some(reason),
-                    inspected.exit_code,
-                    tail.as_deref(),
-                )
-                .await?;
-            let _ = self
-                .store
-                .record_event(
-                    if inspected.oom_killed {
-                        "instance.oom"
-                    } else {
-                        "instance.crashed"
-                    },
-                    Some(&svc.name),
-                    Some(&self.config.node_id),
-                    Some(&inst.id),
-                    &format!(
-                        "Instance failed during startup ({reason}, exit {:?})",
-                        inspected.exit_code
-                    ),
-                    json!({ "exit_code": inspected.exit_code, "oom_killed": inspected.oom_killed }),
-                )
-                .await;
-            return Ok(None);
+            self.fail_local_instance(
+                inst,
+                &container_id,
+                reason,
+                inspected.exit_code,
+                &format!(
+                    "Instance failed during startup ({reason}, exit {:?})",
+                    inspected.exit_code
+                ),
+            )
+            .await?;
+            return Ok(StartOutcome::Failed);
         }
 
         // Step C: Run HTTP readiness probe if configured.
@@ -984,8 +1091,10 @@ impl Agent {
             _ => true,
         };
 
-        if healthy
-            && self
+        if healthy {
+            // `false` means the leader already moved this instance on (e.g. to draining);
+            // the container keeps running and the drain path stops it.
+            if self
                 .store
                 .update_instance_running(
                     &inst.id,
@@ -994,10 +1103,32 @@ impl Agent {
                     InstanceStatus::Healthy,
                 )
                 .await?
-        {
-            info!(service = %svc.name, instance = %inst.id, port = ?host_port, "instance marked healthy");
+            {
+                info!(service = %svc.name, instance = %inst.id, port = ?host_port, "instance marked healthy");
+            }
+            return Ok(StartOutcome::Live(container_id));
         }
-        Ok(Some(container_id))
+
+        // A container that never passes its health check would otherwise stay `starting`
+        // forever and block the rolling surge. `updated_at` was set when it started.
+        let probing_for = Utc::now() - inst.updated_at;
+        if inst.container_id.is_some()
+            && probing_for > Duration::seconds(i64::from(svc.deploy_timeout_seconds))
+        {
+            self.fail_local_instance(
+                inst,
+                &container_id,
+                "health_check_failed",
+                None,
+                &format!(
+                    "Instance did not pass its health check within {}s",
+                    svc.deploy_timeout_seconds
+                ),
+            )
+            .await?;
+            return Ok(StartOutcome::Failed);
+        }
+        Ok(StartOutcome::Live(container_id))
     }
 
     /// Returns `true` if the container is still running, or `false` if it crashed and was removed.
@@ -1009,45 +1140,67 @@ impl Agent {
             Ok(v) => v,
             Err(_) => return Ok(true),
         };
-        if !inspected.running {
-            let reason = if inspected.oom_killed {
-                "oom_killed"
-            } else {
-                "exit_code"
-            };
-            let tail = self.runtime.tail_logs(cid, 50).await.ok();
-            let _ = self.runtime.stop_and_remove(cid, 1).await;
-            self.cleanup_instance_local_state(&inst.id);
-            self.store
-                .finish_instance(
-                    &inst.id,
-                    InstanceStatus::Failed,
-                    Some(reason),
-                    inspected.exit_code,
-                    tail.as_deref(),
-                )
-                .await?;
-            let _ = self
-                .store
-                .record_event(
-                    if inspected.oom_killed {
-                        "instance.oom"
-                    } else {
-                        "instance.crashed"
-                    },
-                    Some(&inst.service_name),
-                    Some(&self.config.node_id),
-                    Some(&inst.id),
-                    &format!(
-                        "Running instance exited unexpectedly ({reason}, exit {:?})",
-                        inspected.exit_code
-                    ),
-                    json!({ "exit_code": inspected.exit_code, "oom_killed": inspected.oom_killed }),
-                )
-                .await;
-            return Ok(false);
+        if inspected.running {
+            return Ok(true);
         }
-        Ok(true)
+        let reason = if inspected.oom_killed {
+            "oom_killed"
+        } else {
+            "exit_code"
+        };
+        self.fail_local_instance(
+            inst,
+            cid,
+            reason,
+            inspected.exit_code,
+            &format!(
+                "Running instance exited unexpectedly ({reason}, exit {:?})",
+                inspected.exit_code
+            ),
+        )
+        .await?;
+        Ok(false)
+    }
+
+    /// Saves the log tail of a failed container, removes it with its IAM grant and scratch
+    /// directory, marks the instance failed, and records an event.
+    async fn fail_local_instance(
+        &self,
+        inst: &Instance,
+        container_id: &str,
+        reason: &str,
+        exit_code: Option<i32>,
+        message: &str,
+    ) -> anyhow::Result<()> {
+        let tail = self.runtime.tail_logs(container_id, 50).await.ok();
+        let _ = self.runtime.stop_and_remove(container_id, 1).await;
+        self.cleanup_instance_local_state(&inst.id);
+        self.store
+            .finish_instance(
+                &inst.id,
+                InstanceStatus::Failed,
+                Some(reason),
+                exit_code,
+                tail.as_deref(),
+            )
+            .await?;
+        let kind = match reason {
+            "oom_killed" => "instance.oom",
+            "health_check_failed" => "instance.unhealthy",
+            _ => "instance.crashed",
+        };
+        let _ = self
+            .store
+            .record_event(
+                kind,
+                Some(&inst.service_name),
+                Some(&self.config.node_id),
+                Some(&inst.id),
+                message,
+                json!({ "exit_code": exit_code, "reason": reason }),
+            )
+            .await;
+        Ok(())
     }
 
     /// Strictly sequential drain-before-SIGTERM:
