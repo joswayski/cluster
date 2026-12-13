@@ -459,6 +459,22 @@ impl OciRuntime {
             .await?;
             run_cmd("ip", &["addr", "add", BRIDGE_CIDR, "dev", BRIDGE_NAME]).await?;
         }
+        // A bridge without an explicitly set MAC adopts the lowest MAC among its ports, so
+        // adding or removing a container's veth can change the gateway's MAC. Containers
+        // keep the old MAC cached and their replies vanish until ARP expires (~30s of
+        // connect timeouts on every deploy). Pin the bridge's current MAC (address type 3
+        // = set by userspace), which keeps running containers' ARP entries valid.
+        let sys = Path::new("/sys/class/net").join(BRIDGE_NAME);
+        let assign_type = fs::read_to_string(sys.join("addr_assign_type")).unwrap_or_default();
+        if assign_type.trim() != "3"
+            && let Ok(mac) = fs::read_to_string(sys.join("address"))
+        {
+            run_cmd(
+                "ip",
+                &["link", "set", "dev", BRIDGE_NAME, "address", mac.trim()],
+            )
+            .await?;
+        }
         // Always ensure the AWS-SDK-allowlisted ECS credential IP is present on `cluster0`
         // so containers reach the node's LocalIamBroker over plain HTTP link-local.
         let _ = Command::new("ip")
@@ -1460,6 +1476,10 @@ impl ContainerRuntime for OciRuntime {
             }
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                // The reader closed the tab or CLI: stop polling a quiet log forever.
+                if tx.is_closed() {
+                    return;
+                }
                 let Ok(mut f) = tokio::fs::File::open(&log_path).await else {
                     break;
                 };
