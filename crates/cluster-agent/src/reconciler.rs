@@ -248,11 +248,14 @@ impl Agent {
             .iter()
             .filter(|n| n.status == NodeStatus::Ready && !offline.contains(&n.id))
             .collect();
-        let node_status: HashMap<&str, NodeStatus> = snapshot
+        let mut node_status: HashMap<&str, NodeStatus> = snapshot
             .nodes
             .iter()
             .map(|n| (n.id.as_str(), n.status))
             .collect();
+        for node_id in &offline {
+            node_status.insert(node_id.as_str(), NodeStatus::Offline);
+        }
 
         // Mark instances on offline nodes as failed so replacements schedule immediately.
         for inst in &snapshot.instances {
@@ -287,6 +290,20 @@ impl Agent {
         }
 
         for svc in &snapshot.services {
+            // Re-confirm leader lease before mutating each service so a stalled node
+            // never schedules duplicate replicas after another node takes over.
+            if !self
+                .store
+                .try_acquire_lease("leader", &self.config.node_id, Duration::seconds(15))
+                .await?
+            {
+                warn!(
+                    node = %self.config.node_id,
+                    service = %svc.name,
+                    "lost leader lease mid-reconcile; yielding immediately"
+                );
+                return Ok(());
+            }
             self.reconcile_service_as_leader(
                 svc,
                 snapshot,
@@ -660,7 +677,9 @@ impl Agent {
                 // Uses 169.254.170.2 (the official AWS-SDK-allowlisted ECS credential link-local IP)
                 // and disables EC2 IMDS fallback so containers only ever see their scoped role.
                 if let Some(role_arn) = &svc.iam_role_arn {
-                    let token = self.iam.issue_token(&svc.name, role_arn);
+                    let token = self
+                        .iam
+                        .issue_token_for_instance(&inst.id, &svc.name, role_arn);
                     env.insert(
                         "AWS_CONTAINER_CREDENTIALS_FULL_URI".to_string(),
                         format!(
@@ -898,6 +917,8 @@ impl Agent {
         if let Some(token) = self.instance_iam_tokens.lock().unwrap().remove(instance_id) {
             self.iam.revoke_token(&token);
         }
+        // Also revoke any persisted grant for this instance_id across agent restarts.
+        self.iam.revoke_by_instance(instance_id);
     }
 }
 

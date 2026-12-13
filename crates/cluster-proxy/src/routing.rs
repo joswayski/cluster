@@ -217,10 +217,17 @@ impl RoutingTable {
                 excluded_instances,
             )
             .or_else(|| {
-                // If no explicit preview header was requested and the chosen slot has no healthy
-                // endpoints, fall back to the alternate slot only when its weight > 0.
+                // If an explicit `X-Cluster-Slot` header named a slot with zero healthy
+                // endpoints (e.g. an external client sending `X-Cluster-Slot: green` on a
+                // blue-only service), fall back to the active weighted slot instead of 503.
                 if slot_override.is_some() {
-                    return None;
+                    let active_slot = self.pick_slot(route);
+                    return self.pick_endpoint(
+                        &route.service_name,
+                        active_slot,
+                        ejected,
+                        excluded_instances,
+                    );
                 }
                 let alt = desired_slot.other();
                 let alt_weight = match alt {
@@ -599,11 +606,18 @@ mod tests {
         assert_eq!(web.service_name, "caper-web");
         assert_eq!(web.endpoint.instance_id, "web-1");
 
-        // Auto-registered internal service-name route resolves without explicit route or CoreDNS
+        // Auto-register internal service-name route resolves without explicit route or CoreDNS
         let internal = table
             .select_backend("caper-api:8080", "/healthz", None, &ej, &empty)
             .unwrap();
         assert_eq!(internal.service_name, "caper-api");
         assert_eq!(internal.endpoint.instance_id, "api-local");
+
+        // Spoofed X-Cluster-Slot: green on a blue-only service falls back to blue instead of 503
+        let fallback = table
+            .select_backend("caper.chat", "/login", Some(Slot::Green), &ej, &empty)
+            .unwrap();
+        assert_eq!(fallback.service_name, "caper-web");
+        assert_eq!(fallback.endpoint.instance_id, "web-1");
     }
 }

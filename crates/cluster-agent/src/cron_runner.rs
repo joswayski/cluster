@@ -124,12 +124,13 @@ impl CronRunner {
             }
         }
 
+        let forbid_concurrent = job.concurrency_policy == ConcurrencyPolicy::Forbid;
         let Some(run) = self
             .store
-            .claim_cron_run(&job.name, scheduled_at, &self.node_id)
+            .claim_cron_run_with_policy(&job.name, scheduled_at, &self.node_id, forbid_concurrent)
             .await?
         else {
-            // Another node won the unique Postgres lock for this exact scheduled tick.
+            // Another node won the unique Postgres lock or an active run blocked `Forbid`.
             return Ok(false);
         };
 

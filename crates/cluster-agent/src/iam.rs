@@ -21,12 +21,15 @@ pub struct EcsCredentialsResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedGrant {
+    #[serde(default)]
+    instance_id: Option<String>,
     service_name: String,
     role_arn: String,
 }
 
 #[derive(Debug, Clone)]
 struct RoleGrant {
+    instance_id: Option<String>,
     service_name: String,
     role_arn: String,
     cached: Option<(EcsCredentialsResponse, DateTime<Utc>)>,
@@ -66,6 +69,7 @@ impl LocalIamBroker {
                 grants.insert(
                     token,
                     RoleGrant {
+                        instance_id: g.instance_id,
                         service_name: g.service_name,
                         role_arn: g.role_arn,
                         cached: None,
@@ -93,6 +97,7 @@ impl LocalIamBroker {
                 (
                     k,
                     PersistedGrant {
+                        instance_id: v.instance_id.clone(),
                         service_name: v.service_name.clone(),
                         role_arn: v.role_arn.clone(),
                     },
@@ -101,12 +106,22 @@ impl LocalIamBroker {
             .collect();
         if let Ok(bytes) = serde_json::to_vec(&persisted) {
             let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                }
+            #[cfg(unix)]
+            let write_ok = {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .and_then(|mut f| f.write_all(&bytes))
+                    .is_ok()
+            };
+            #[cfg(not(unix))]
+            let write_ok = std::fs::write(&tmp, &bytes).is_ok();
+            if write_ok {
                 let _ = std::fs::rename(&tmp, path);
             }
         }
@@ -114,11 +129,32 @@ impl LocalIamBroker {
 
     /// Registers a container-scoped bearer token bound to a single IAM role ARN.
     pub fn issue_token(&self, service_name: &str, role_arn: &str) -> String {
+        self.issue_token_inner(None, service_name, role_arn)
+    }
+
+    /// Registers a container-scoped bearer token tied to `instance_id` so revocation
+    /// still succeeds even after `cluster-agent` restarts.
+    pub fn issue_token_for_instance(
+        &self,
+        instance_id: &str,
+        service_name: &str,
+        role_arn: &str,
+    ) -> String {
+        self.issue_token_inner(Some(instance_id.to_string()), service_name, role_arn)
+    }
+
+    fn issue_token_inner(
+        &self,
+        instance_id: Option<String>,
+        service_name: &str,
+        role_arn: &str,
+    ) -> String {
         let token = format!("clr-{}", uuid::Uuid::new_v4().simple());
         let mut map = self.grants.lock().unwrap();
         map.insert(
             token.clone(),
             RoleGrant {
+                instance_id,
                 service_name: service_name.to_string(),
                 role_arn: role_arn.to_string(),
                 cached: None,
@@ -131,6 +167,15 @@ impl LocalIamBroker {
     pub fn revoke_token(&self, token: &str) {
         let mut map = self.grants.lock().unwrap();
         if map.remove(token).is_some() {
+            self.persist(&map);
+        }
+    }
+
+    pub fn revoke_by_instance(&self, instance_id: &str) {
+        let mut map = self.grants.lock().unwrap();
+        let before = map.len();
+        map.retain(|_, v| v.instance_id.as_deref() != Some(instance_id));
+        if map.len() != before {
             self.persist(&map);
         }
     }
@@ -199,5 +244,35 @@ async fn handle_credentials(
     match broker.resolve_for_token(clean).await {
         Ok(creds) => (StatusCode::OK, axum::Json(creds)).into_response(),
         Err(code) => code.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revoke_by_instance_cleans_persisted_grants() {
+        let dir = std::env::temp_dir().join(format!("cluster-iam-test-{}", uuid::Uuid::new_v4()));
+        let state_path = dir.join("iam-grants.json");
+        let broker = LocalIamBroker {
+            grants: Arc::new(Mutex::new(HashMap::new())),
+            sts: None,
+            state_path: Some(state_path.clone()),
+        };
+
+        let tok_a = broker.issue_token_for_instance("inst-a", "caper-api", "arn:aws:iam::1:role/a");
+        let tok_b = broker.issue_token_for_instance("inst-b", "caper-api", "arn:aws:iam::1:role/b");
+        assert!(broker.grants.lock().unwrap().contains_key(&tok_a));
+        assert!(broker.grants.lock().unwrap().contains_key(&tok_b));
+
+        broker.revoke_by_instance("inst-a");
+        assert!(!broker.grants.lock().unwrap().contains_key(&tok_a));
+        assert!(broker.grants.lock().unwrap().contains_key(&tok_b));
+
+        let raw = std::fs::read_to_string(&state_path).unwrap();
+        assert!(!raw.contains(&tok_a));
+        assert!(raw.contains(&tok_b));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

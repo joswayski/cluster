@@ -224,6 +224,7 @@ impl Store {
     }
 
     /// Atomically acquires or renews a short-lived lease row (e.g. `leader`).
+    /// Uses Postgres' own `now()` clock so node clock skew can never cause split-brain.
     /// Works identically with 1, 2, or N nodes without Raft quorum.
     pub async fn try_acquire_lease(
         &self,
@@ -231,14 +232,14 @@ impl Store {
         node_id: &str,
         ttl: Duration,
     ) -> anyhow::Result<bool> {
-        let expires_at = Utc::now() + ttl;
+        let ttl_ms = ttl.num_milliseconds().max(1);
         let row = sqlx::query(
             r#"
             INSERT INTO leases (name, holder_node_id, expires_at)
-            VALUES ($1, $2, $3)
+            VALUES ($1, $2, now() + ($3::bigint * interval '1 millisecond'))
             ON CONFLICT (name) DO UPDATE
             SET holder_node_id = EXCLUDED.holder_node_id,
-                expires_at = EXCLUDED.expires_at
+                expires_at = now() + ($3::bigint * interval '1 millisecond')
             WHERE leases.holder_node_id = $2
                OR leases.expires_at < now()
             RETURNING holder_node_id
@@ -246,7 +247,7 @@ impl Store {
         )
         .bind(lease_name)
         .bind(node_id)
-        .bind(expires_at)
+        .bind(ttl_ms)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.is_some())
@@ -322,12 +323,12 @@ impl Store {
         &self,
         stale_after: Duration,
     ) -> anyhow::Result<Vec<String>> {
-        let cutoff = Utc::now() - stale_after;
+        let stale_ms = stale_after.num_milliseconds().max(1);
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
-            "UPDATE nodes SET status = 'offline' WHERE status = 'ready' AND last_heartbeat_at < $1 RETURNING id",
+            "UPDATE nodes SET status = 'offline' WHERE status = 'ready' AND last_heartbeat_at < now() - ($1::bigint * interval '1 millisecond') RETURNING id",
         )
-        .bind(cutoff)
+        .bind(stale_ms)
         .fetch_all(&mut *tx)
         .await?;
         let ids: Vec<String> = rows.into_iter().map(|r| r.get("id")).collect();
@@ -1180,7 +1181,41 @@ impl Store {
         scheduled_at: DateTime<Utc>,
         node_id: &str,
     ) -> anyhow::Result<Option<CronRun>> {
+        self.claim_cron_run_with_policy(cron_job_name, scheduled_at, node_id, false)
+            .await
+    }
+
+    /// Atomically claims a cron run while holding a `FOR UPDATE` row lock on `cron_jobs`.
+    /// When `forbid_concurrent` is true, rejects the claim inside the same transaction if
+    /// any `starting` or `running` run already exists (preventing manual vs scheduled races).
+    pub async fn claim_cron_run_with_policy(
+        &self,
+        cron_job_name: &str,
+        scheduled_at: DateTime<Utc>,
+        node_id: &str,
+        forbid_concurrent: bool,
+    ) -> anyhow::Result<Option<CronRun>> {
         let mut tx = self.pool.begin().await?;
+        let locked = sqlx::query("SELECT name FROM cron_jobs WHERE name = $1 FOR UPDATE")
+            .bind(cron_job_name)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if locked.is_none() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        if forbid_concurrent {
+            let has_active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM cron_runs WHERE cron_job_name = $1 AND status IN ('starting', 'running'))",
+            )
+            .bind(cron_job_name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if has_active {
+                tx.commit().await?;
+                return Ok(None);
+            }
+        }
         let row = sqlx::query(
             r#"
             INSERT INTO cron_runs (cron_job_name, scheduled_at, node_id, status)

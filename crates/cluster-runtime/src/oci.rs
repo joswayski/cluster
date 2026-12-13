@@ -41,8 +41,15 @@ pub struct OciRuntime {
     runc_root: PathBuf,
     http: reqwest::Client,
     pull_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    alloc_state: Mutex<AllocState>,
     next_ip_octet: AtomicU16,
     next_host_port: AtomicU16,
+}
+
+#[derive(Default)]
+struct AllocState {
+    reserved_ips: HashSet<String>,
+    reserved_ports: HashSet<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +121,7 @@ impl OciRuntime {
             runc_root,
             http,
             pull_locks: Mutex::new(HashMap::new()),
+            alloc_state: Mutex::new(AllocState::default()),
             next_ip_octet: AtomicU16::new(max_ip_idx.saturating_add(1)),
             next_host_port: AtomicU16::new(30000),
         })
@@ -464,22 +472,61 @@ impl OciRuntime {
             "MASQUERADE",
         ])
         .await?;
+        // Defense-in-depth isolation for containers on `cluster0`:
+        // 1) Block containers from reaching the host's admin HTTP/WS API (port 9443).
+        // 2) Block containers from reaching EC2 IMDS (169.254.169.254); containers that
+        //    need AWS credentials use the per-container scoped ECS broker at 169.254.170.2:9444.
+        ensure_iptables(&[
+            "-I",
+            "INPUT",
+            "-i",
+            BRIDGE_NAME,
+            "-p",
+            "tcp",
+            "--dport",
+            "9443",
+            "-j",
+            "DROP",
+        ])
+        .await?;
+        ensure_iptables(&[
+            "-I",
+            "FORWARD",
+            "-i",
+            BRIDGE_NAME,
+            "-d",
+            "169.254.169.254/32",
+            "-j",
+            "DROP",
+        ])
+        .await?;
         ensure_iptables(&["-A", "FORWARD", "-i", BRIDGE_NAME, "-j", "ACCEPT"]).await?;
         ensure_iptables(&["-A", "FORWARD", "-o", BRIDGE_NAME, "-j", "ACCEPT"]).await?;
         Ok(())
     }
 
-    fn allocate_ip(&self) -> String {
-        let mut used: HashSet<String> = HashSet::new();
+    fn allocate_ip_and_port(
+        &self,
+        bind_ip: &str,
+        needs_port: bool,
+    ) -> anyhow::Result<(String, Option<i32>)> {
+        let mut alloc = self.alloc_state.lock().unwrap();
+        let mut used_ips: HashSet<String> = alloc.reserved_ips.clone();
+        let mut used_ports: HashSet<i32> = alloc.reserved_ports.clone();
         if let Ok(entries) = fs::read_dir(self.root_dir.join("containers")) {
             for entry in entries.flatten() {
                 if let Ok(raw) = fs::read_to_string(entry.path().join("meta.json"))
                     && let Ok(meta) = serde_json::from_str::<ContainerMeta>(&raw)
                 {
-                    used.insert(meta.container_ip);
+                    used_ips.insert(meta.container_ip);
+                    if let Some(p) = meta.host_port {
+                        used_ports.insert(p);
+                    }
                 }
             }
         }
+
+        let mut chosen_ip = None;
         for _ in 0..60_000 {
             let mut n = self.next_ip_octet.fetch_add(1, Ordering::Relaxed);
             if !(2..=65_000).contains(&n) {
@@ -487,40 +534,52 @@ impl OciRuntime {
                 n = 2;
             }
             let ip = format!("10.88.{}.{}", (n / 254), (n % 254) + 1);
-            if ip != BRIDGE_GW && !used.contains(&ip) {
-                return ip;
+            if ip != BRIDGE_GW && !used_ips.contains(&ip) {
+                chosen_ip = Some(ip);
+                break;
             }
         }
-        "10.88.250.2".to_string()
-    }
+        let container_ip =
+            chosen_ip.ok_or_else(|| anyhow!("no free container IP in 10.88.0.0/16"))?;
 
-    fn allocate_host_port(&self, bind_ip: &str) -> anyhow::Result<i32> {
-        let mut used: HashSet<i32> = HashSet::new();
-        if let Ok(entries) = fs::read_dir(self.root_dir.join("containers")) {
-            for entry in entries.flatten() {
-                if let Ok(raw) = fs::read_to_string(entry.path().join("meta.json"))
-                    && let Ok(meta) = serde_json::from_str::<ContainerMeta>(&raw)
-                    && let Some(p) = meta.host_port
-                {
-                    used.insert(p);
+        let host_port = if needs_port {
+            let ip: IpAddr = bind_ip.parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
+            let mut chosen_port = None;
+            for _ in 0..10_000 {
+                let mut p = self.next_host_port.fetch_add(1, Ordering::Relaxed);
+                if !(30000..=39999).contains(&p) {
+                    self.next_host_port.store(30000, Ordering::Relaxed);
+                    p = 30000;
+                }
+                if used_ports.contains(&i32::from(p)) {
+                    continue;
+                }
+                if TcpListener::bind((ip, p)).is_ok() {
+                    chosen_port = Some(i32::from(p));
+                    break;
                 }
             }
+            Some(
+                chosen_port
+                    .ok_or_else(|| anyhow!("no free ephemeral host port in 30000..=39999"))?,
+            )
+        } else {
+            None
+        };
+
+        alloc.reserved_ips.insert(container_ip.clone());
+        if let Some(p) = host_port {
+            alloc.reserved_ports.insert(p);
         }
-        let ip: IpAddr = bind_ip.parse().unwrap_or(IpAddr::from([0, 0, 0, 0]));
-        for _ in 0..10_000 {
-            let mut p = self.next_host_port.fetch_add(1, Ordering::Relaxed);
-            if !(30000..=39999).contains(&p) {
-                self.next_host_port.store(30000, Ordering::Relaxed);
-                p = 30000;
-            }
-            if used.contains(&i32::from(p)) {
-                continue;
-            }
-            if TcpListener::bind((ip, p)).is_ok() {
-                return Ok(i32::from(p));
-            }
+        Ok((container_ip, host_port))
+    }
+
+    fn release_reservation(&self, ip: &str, port: Option<i32>) {
+        let mut alloc = self.alloc_state.lock().unwrap();
+        alloc.reserved_ips.remove(ip);
+        if let Some(p) = port {
+            alloc.reserved_ports.remove(&p);
         }
-        Err(anyhow!("no free ephemeral host port in 30000..=39999"))
     }
 
     async fn setup_container_network(
@@ -744,6 +803,11 @@ impl ContainerRuntime for OciRuntime {
         fs::create_dir_all(&upper)?;
         fs::create_dir_all(&work)?;
         fs::create_dir_all(&merged)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
 
         // Mount instant copy-on-write overlayfs over the shared read-only base rootfs.
         let mount_opts = format!(
@@ -765,11 +829,8 @@ impl ContainerRuntime for OciRuntime {
         )
         .await?;
 
-        let container_ip = self.allocate_ip();
-        let host_port = match spec.container_port {
-            Some(_) => Some(self.allocate_host_port(&spec.bind_ip)?),
-            None => None,
-        };
+        let (container_ip, host_port) =
+            self.allocate_ip_and_port(&spec.bind_ip, spec.container_port.is_some())?;
         let (netns, veth_host) = match self
             .setup_container_network(
                 &short_id,
@@ -782,6 +843,7 @@ impl ContainerRuntime for OciRuntime {
         {
             Ok(pair) => pair,
             Err(err) => {
+                self.release_reservation(&container_ip, host_port);
                 let _ = Command::new("umount")
                     .args(["-l", &merged.to_string_lossy()])
                     .status()
@@ -950,16 +1012,30 @@ impl ContainerRuntime for OciRuntime {
                 ]
             }
         });
-        fs::write(
-            dir.join("config.json"),
-            serde_json::to_vec_pretty(&oci_config)?,
-        )?;
+        {
+            let config_bytes = serde_json::to_vec_pretty(&oci_config)?;
+            let config_path = dir.join("config.json");
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&config_path)?;
+                f.write_all(&config_bytes)?;
+            }
+            #[cfg(not(unix))]
+            fs::write(&config_path, &config_bytes)?;
+        }
 
         let meta = ContainerMeta {
             container_id: container_id.clone(),
             service_name: spec.service_name.clone(),
             image: spec.image.clone(),
-            container_ip,
+            container_ip: container_ip.clone(),
             bind_ip: spec.bind_ip.clone(),
             container_port: spec.container_port,
             host_port,
@@ -968,6 +1044,7 @@ impl ContainerRuntime for OciRuntime {
             cgroup_path,
         };
         fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&meta)?)?;
+        self.release_reservation(&container_ip, host_port);
 
         let log_path = dir.join("app.log");
         let log_out = OpenOptions::new()
@@ -976,48 +1053,72 @@ impl ContainerRuntime for OciRuntime {
             .open(&log_path)?;
         let log_err = log_out.try_clone()?;
 
-        // `runc create` spawns the isolated app process inheriting `app.log` as stdout/stderr,
-        // then exits immediately (0 MiB shim overhead). `runc start` unblocks it.
-        let create_status = Command::new(&self.runc_bin)
-            .arg("--root")
-            .arg(&self.runc_root)
-            .args(["create", "--bundle"])
-            .arg(&dir)
-            .arg(&container_id)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err))
-            .status()
-            .await
-            .with_context(|| format!("running {} create for {container_id}", self.runc_bin))?;
-        if !create_status.success() {
-            let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
-            self.teardown_container_network(&meta).await;
-            let _ = Command::new("umount")
-                .args(["-l", &merged.to_string_lossy()])
+        if spec.instance_id.starts_with("cron-") {
+            // Oneshot cron containers run under a lightweight `runc run` child so we capture
+            // their exact process exit code (0 = Succeeded, non-zero = Failed).
+            let mut child = Command::new(&self.runc_bin)
+                .arg("--root")
+                .arg(&self.runc_root)
+                .args(["run", "--bundle"])
+                .arg(&dir)
+                .arg(&container_id)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_out))
+                .stderr(Stdio::from(log_err))
+                .spawn()
+                .with_context(|| format!("spawning {} run for {container_id}", self.runc_bin))?;
+            let exit_file = dir.join("exit_code");
+            tokio::spawn(async move {
+                let code = match child.wait().await {
+                    Ok(status) => status.code().unwrap_or(1),
+                    Err(_) => 1,
+                };
+                let _ = fs::write(&exit_file, code.to_string());
+            });
+        } else {
+            // Long-lived service containers use `runc create` + `runc start` so the app process
+            // inherits `app.log` directly and survives agent restarts with 0 MiB shim overhead.
+            let create_status = Command::new(&self.runc_bin)
+                .arg("--root")
+                .arg(&self.runc_root)
+                .args(["create", "--bundle"])
+                .arg(&dir)
+                .arg(&container_id)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_out))
+                .stderr(Stdio::from(log_err))
                 .status()
-                .await;
-            let _ = fs::remove_dir_all(&dir);
-            return Err(anyhow!(
-                "{} create failed for {container_id} (status {create_status}): {log_tail}",
-                self.runc_bin
-            ));
-        }
+                .await
+                .with_context(|| format!("running {} create for {container_id}", self.runc_bin))?;
+            if !create_status.success() {
+                let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
+                self.teardown_container_network(&meta).await;
+                let _ = Command::new("umount")
+                    .args(["-l", &merged.to_string_lossy()])
+                    .status()
+                    .await;
+                let _ = fs::remove_dir_all(&dir);
+                return Err(anyhow!(
+                    "{} create failed for {container_id} (status {create_status}): {log_tail}",
+                    self.runc_bin
+                ));
+            }
 
-        let start_out = Command::new(&self.runc_bin)
-            .arg("--root")
-            .arg(&self.runc_root)
-            .args(["start", &container_id])
-            .output()
-            .await
-            .with_context(|| format!("running {} start for {container_id}", self.runc_bin))?;
-        if !start_out.status.success() {
-            let stderr = String::from_utf8_lossy(&start_out.stderr);
-            let _ = self.stop_and_remove(&container_id, 1).await;
-            return Err(anyhow!(
-                "{} start failed for {container_id}: {stderr}",
-                self.runc_bin
-            ));
+            let start_out = Command::new(&self.runc_bin)
+                .arg("--root")
+                .arg(&self.runc_root)
+                .args(["start", &container_id])
+                .output()
+                .await
+                .with_context(|| format!("running {} start for {container_id}", self.runc_bin))?;
+            if !start_out.status.success() {
+                let stderr = String::from_utf8_lossy(&start_out.stderr);
+                let _ = self.stop_and_remove(&container_id, 1).await;
+                return Err(anyhow!(
+                    "{} start failed for {container_id}: {stderr}",
+                    self.runc_bin
+                ));
+            }
         }
 
         info!(
@@ -1062,10 +1163,19 @@ impl ContainerRuntime for OciRuntime {
             }
         }
 
+        let recorded_exit = fs::read_to_string(dir.join("exit_code"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        let exit_code = if running {
+            None
+        } else {
+            Some(recorded_exit.unwrap_or(1))
+        };
+
         Ok(ContainerInspect {
             running,
             oom_killed,
-            exit_code: if running { None } else { Some(1) },
+            exit_code,
             host_port,
         })
     }
@@ -1334,7 +1444,7 @@ async fn run_cmd(program: &str, args: &[&str]) -> anyhow::Result<()> {
 async fn ensure_iptables(add_args: &[&str]) -> anyhow::Result<()> {
     let check_args: Vec<&str> = add_args
         .iter()
-        .map(|&a| if a == "-A" { "-C" } else { a })
+        .map(|&a| if a == "-A" || a == "-I" { "-C" } else { a })
         .collect();
     let exists = Command::new("iptables")
         .args(&check_args)

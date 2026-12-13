@@ -66,6 +66,17 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .with_state(state)
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Result<(), StatusCode> {
     let Some(token) = expected else {
         return Ok(());
@@ -75,7 +86,7 @@ fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Result<(), Stat
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
-    if provided == token {
+    if constant_time_eq(provided.as_bytes(), token.as_bytes()) {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
