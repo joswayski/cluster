@@ -11,7 +11,7 @@ pub use manifest::{
 pub use model::{
     ClusterEvent, ClusterSnapshot, ConcurrencyPolicy, CronJob, CronRun, CronRunStatus,
     DeployStrategy, Deployment, DeploymentStatus, Instance, InstanceStatus, MatchType,
-    MissedPolicy, Node, NodeStatus, Route, SecretRef, Service, Slot, compute_config_hash,
-    hex_encode,
+    MissedPolicy, Node, NodeStatus, Route, SecretRef, Service, ServiceRuntimeSpec, Slot,
+    compute_config_hash, hex_encode,
 };
 pub use store::{StaleNodes, Store};

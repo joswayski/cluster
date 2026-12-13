@@ -2,7 +2,8 @@ use crate::manifest::{CronManifest, ServiceManifest};
 use crate::model::{
     ClusterEvent, ClusterSnapshot, ConcurrencyPolicy, CronJob, CronRun, CronRunStatus,
     DeployStrategy, Deployment, DeploymentStatus, Instance, InstanceStatus, MatchType,
-    MissedPolicy, Node, NodeStatus, Route, SecretRef, Service, Slot, compute_config_hash,
+    MissedPolicy, Node, NodeStatus, Route, SecretRef, Service, ServiceRuntimeSpec, Slot,
+    compute_config_hash,
 };
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Duration, Utc};
@@ -214,6 +215,38 @@ impl Store {
             .await
             .context("running cluster database migrations")?;
         Ok(())
+    }
+
+    /// Applies migrations newer than the database's, if any. Costs one query when the
+    /// schema is current. Through PgBouncer (port 6432) it skips sqlx's session advisory
+    /// lock, which transaction pooling can't hold; every migration is additive and
+    /// idempotent, so a node that loses a race just re-checks and finds it applied.
+    /// Returns whether this call applied anything.
+    pub async fn migrate_if_pending(&self) -> anyhow::Result<bool> {
+        let mut migrator = sqlx::migrate!("../../migrations");
+        let latest = migrator.iter().map(|m| m.version).max().unwrap_or(0);
+        if self.applied_migration_version().await >= latest {
+            return Ok(false);
+        }
+        if self.pool.connect_options().get_port() == 6432 {
+            migrator.set_locking(false);
+        }
+        match migrator.run(&self.pool).await {
+            Ok(()) => Ok(true),
+            Err(_) if self.applied_migration_version().await >= latest => Ok(false),
+            Err(err) => Err(err).context("running cluster database migrations"),
+        }
+    }
+
+    async fn applied_migration_version(&self) -> i64 {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT max(version) FROM _sqlx_migrations WHERE success",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0)
     }
 
     pub async fn get_revision(&self) -> anyhow::Result<i64> {
@@ -481,20 +514,20 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         // Lock the row so concurrent applies/deploys/secret syncs serialize instead of
         // computing the next generation from the same stale read.
-        let existing = sqlx::query(
-            "SELECT image, secrets_digest, config_hash, desired_generation, active_slot FROM services WHERE name = $1 FOR UPDATE",
-        )
-        .bind(name)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let existing = sqlx::query("SELECT * FROM services WHERE name = $1 FOR UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(row_to_service)
+            .transpose()?;
 
-        let (prev_image, secrets_digest, prev_hash, prev_gen, active_slot) = match existing {
-            Some(row) => (
-                Some(row.get::<String, _>("image")),
-                row.get::<String, _>("secrets_digest"),
-                row.get::<String, _>("config_hash"),
-                row.get::<i64, _>("desired_generation"),
-                Slot::parse(&row.get::<String, _>("active_slot")).unwrap_or(Slot::Blue),
+        let (prev_image, secrets_digest, prev_hash, prev_gen, active_slot) = match &existing {
+            Some(svc) => (
+                Some(svc.image.clone()),
+                svc.secrets_digest.clone(),
+                svc.config_hash.clone(),
+                svc.desired_generation,
+                svc.active_slot,
             ),
             None => (None, String::new(), String::new(), 0, Slot::Blue),
         };
@@ -522,6 +555,10 @@ impl Store {
         };
 
         let previous_image = if changed { prev_image.clone() } else { None };
+        let previous_spec = match &existing {
+            Some(svc) if changed => Some(serde_json::to_value(svc.runtime_spec())?),
+            _ => None,
+        };
 
         sqlx::query(
             r#"
@@ -529,12 +566,13 @@ impl Store {
                 name, image, replicas, strategy, active_slot, container_port, health_path,
                 drain_seconds, deploy_timeout_seconds, spread_across_nodes, cpu_weight,
                 memory_mb, scratch_mb, iam_role_arn, depends_on, command, env_json,
-                secret_refs, secrets_digest, config_hash, desired_generation, previous_image, updated_at
+                secret_refs, secrets_digest, config_hash, desired_generation, previous_image,
+                previous_spec, updated_at
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
                 $8, $9, $10, $11,
                 $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21, $22, now()
+                $18, $19, $20, $21, $22, $23, now()
             )
             ON CONFLICT (name) DO UPDATE SET
                 image = EXCLUDED.image,
@@ -556,6 +594,7 @@ impl Store {
                 config_hash = EXCLUDED.config_hash,
                 desired_generation = EXCLUDED.desired_generation,
                 previous_image = COALESCE(EXCLUDED.previous_image, services.previous_image),
+                previous_spec = COALESCE(EXCLUDED.previous_spec, services.previous_spec),
                 updated_at = now()
             "#,
         )
@@ -581,6 +620,7 @@ impl Store {
         .bind(&config_hash)
         .bind(next_gen)
         .bind(&previous_image)
+        .bind(&previous_spec)
         .execute(&mut *tx)
         .await?;
 
@@ -704,6 +744,7 @@ impl Store {
             r#"
             UPDATE services
             SET previous_image = image,
+                previous_spec = $6,
                 image = $2,
                 strategy = $3,
                 config_hash = $4,
@@ -717,6 +758,7 @@ impl Store {
         .bind(strategy.as_str())
         .bind(&new_hash)
         .bind(next_gen)
+        .bind(serde_json::to_value(svc.runtime_spec())?)
         .execute(&mut *tx)
         .await?;
 
@@ -913,24 +955,23 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| anyhow!("service '{name}' not found"))?;
+        let previous_spec: Option<Value> = row.try_get("previous_spec").unwrap_or(None);
         let svc = row_to_service(row)?;
-        let prev = svc
-            .previous_image
-            .clone()
-            .ok_or_else(|| anyhow!("service '{name}' has no previous image to roll back to"))?;
-
-        let new_hash = compute_config_hash(
-            &prev,
-            svc.container_port,
-            &svc.command,
-            &svc.env,
-            &svc.secret_refs,
-            &svc.secrets_digest,
-            svc.iam_role_arn.as_deref(),
-            svc.memory_mb,
-            svc.cpu_weight,
-            svc.scratch_mb,
-        );
+        // Restore the whole runtime config the service had before its last change. Rows
+        // written before `previous_spec` existed only know the previous image.
+        let target = match previous_spec {
+            Some(v) => {
+                serde_json::from_value::<ServiceRuntimeSpec>(v).context("decoding previous_spec")?
+            }
+            None => ServiceRuntimeSpec {
+                image: svc.previous_image.clone().ok_or_else(|| {
+                    anyhow!("service '{name}' has no previous image to roll back to")
+                })?,
+                ..svc.runtime_spec()
+            },
+        };
+        let prev = target.image.clone();
+        let new_hash = target.config_hash(&svc.secrets_digest);
         let next_gen = svc.desired_generation + 1;
 
         sqlx::query(
@@ -939,6 +980,14 @@ impl Store {
             SET image = $2,
                 config_hash = $3,
                 desired_generation = $4,
+                container_port = $5,
+                command = $6,
+                env_json = $7,
+                secret_refs = $8,
+                iam_role_arn = $9,
+                memory_mb = $10,
+                cpu_weight = $11,
+                scratch_mb = $12,
                 updated_at = now()
             WHERE name = $1
             "#,
@@ -947,6 +996,14 @@ impl Store {
         .bind(&prev)
         .bind(&new_hash)
         .bind(next_gen)
+        .bind(target.container_port)
+        .bind(serde_json::to_value(&target.command)?)
+        .bind(serde_json::to_value(&target.env)?)
+        .bind(serde_json::to_value(&target.secret_refs)?)
+        .bind(&target.iam_role_arn)
+        .bind(target.memory_mb)
+        .bind(target.cpu_weight)
+        .bind(target.scratch_mb)
         .execute(&mut *tx)
         .await?;
 

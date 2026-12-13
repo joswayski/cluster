@@ -320,11 +320,9 @@ async fn async_main() -> anyhow::Result<()> {
             }
             let db_url = require_db_url(cli.database_url)?;
             let store = Store::connect_with_schema(&db_url, Some(&cli.schema)).await?;
-            // Skip `sqlx::migrate!` when schema is already initialized so agents work
-            // cleanly through PgBouncer transaction pooling (port 6432, no advisory locks).
-            if store.get_revision().await.is_err() {
-                store.migrate().await?;
-            }
+            // Apply only migrations this binary adds (none on most restarts), without
+            // advisory locks through PgBouncer transaction pooling (port 6432).
+            store.migrate_if_pending().await?;
 
             let (runtime, secrets, iam): (
                 Arc<dyn ContainerRuntime>,
@@ -415,6 +413,10 @@ async fn async_main() -> anyhow::Result<()> {
             // One-shot CLI commands only need a single Postgres connection so they
             // never compete with agents or apps on small connection limits.
             let store = Store::connect_with_options(&db_url, Some(&cli.schema), 1).await?;
+            // A newer CLI may write columns the agents haven't migrated in yet.
+            if !matches!(other, Commands::Init) {
+                store.migrate_if_pending().await?;
+            }
             dispatch_db_command(other, &store, cli.admin_token.as_deref()).await?;
         }
     }

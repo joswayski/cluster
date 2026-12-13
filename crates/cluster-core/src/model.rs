@@ -143,6 +143,54 @@ pub struct Service {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Everything a service's containers run with (the inputs to `compute_config_hash` except
+/// the live secrets digest). Saved before each change so a rollback restores all of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceRuntimeSpec {
+    pub image: String,
+    pub container_port: Option<i32>,
+    pub command: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub secret_refs: Vec<SecretRef>,
+    pub iam_role_arn: Option<String>,
+    pub memory_mb: i32,
+    pub cpu_weight: i32,
+    pub scratch_mb: Option<i32>,
+}
+
+impl ServiceRuntimeSpec {
+    pub fn config_hash(&self, secrets_digest: &str) -> String {
+        compute_config_hash(
+            &self.image,
+            self.container_port,
+            &self.command,
+            &self.env,
+            &self.secret_refs,
+            secrets_digest,
+            self.iam_role_arn.as_deref(),
+            self.memory_mb,
+            self.cpu_weight,
+            self.scratch_mb,
+        )
+    }
+}
+
+impl Service {
+    pub fn runtime_spec(&self) -> ServiceRuntimeSpec {
+        ServiceRuntimeSpec {
+            image: self.image.clone(),
+            container_port: self.container_port,
+            command: self.command.clone(),
+            env: self.env.clone(),
+            secret_refs: self.secret_refs.clone(),
+            iam_role_arn: self.iam_role_arn.clone(),
+            memory_mb: self.memory_mb,
+            cpu_weight: self.cpu_weight,
+            scratch_mb: self.scratch_mb,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstanceStatus {

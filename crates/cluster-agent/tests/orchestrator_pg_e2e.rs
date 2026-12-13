@@ -339,6 +339,37 @@ CLEANUP_TOKEN = "cron-env-value-must-not-leak"
             .all(|i| i.generation == svc.desired_generation && i.status == InstanceStatus::Healthy)
     );
 
+    // A rollback after a config-only change (same image, new env) restores the old env,
+    // not just the image, and keeps the replicas still running the old config.
+    let before_change = store.get_service("caper-api").await.unwrap().unwrap();
+    let mut bad_spec = manifest.services["caper-api"].clone();
+    bad_spec.image = before_change.image.clone();
+    bad_spec
+        .env
+        .insert("FEATURE_FLAG".into(), "broken-value".into());
+    let (changed_svc, changed) = store.apply_service("caper-api", &bad_spec).await.unwrap();
+    assert!(changed);
+    assert_ne!(changed_svc.config_hash, before_change.config_hash);
+    store
+        .rollback_service("caper-api", Some("manual_rollback"), None)
+        .await
+        .unwrap();
+    let restored = store.get_service("caper-api").await.unwrap().unwrap();
+    assert!(!restored.env.contains_key("FEATURE_FLAG"));
+    assert_eq!(restored.config_hash, before_change.config_hash);
+    for _ in 0..3 {
+        agent1.reconcile_once().await.unwrap();
+        agent2.reconcile_once().await.unwrap();
+    }
+    let kept: std::collections::HashSet<_> = store
+        .list_instances(Some("caper-api"), true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|i| i.container_id)
+        .collect();
+    assert_eq!(kept, v2_cids, "config rollback must not restart replicas");
+
     // 4. Direct AWS Secrets Manager sync triggers rolling update with new secret value!
     secrets.put(
         "production/apps/caper",
@@ -487,7 +518,7 @@ CLEANUP_TOKEN = "cron-env-value-must-not-leak"
         .as_array()
         .unwrap()
         .iter()
-        .find(|d| d["status"] == "rolled_back")
+        .find(|d| d["status"] == "rolled_back" && d["has_log_tail"] == true)
         .unwrap()["id"]
         .as_i64()
         .unwrap();
