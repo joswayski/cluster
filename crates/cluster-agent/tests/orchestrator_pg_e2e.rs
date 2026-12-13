@@ -5,8 +5,8 @@ use cluster_agent::iam::LocalIamBroker;
 use cluster_agent::reconciler::{Agent, AgentConfig};
 use cluster_agent::secrets::MemorySecretsProvider;
 use cluster_core::{
-    ClusterManifest, CronRunStatus, DeployStrategy, DeploymentStatus, InstanceStatus, NodeStatus,
-    Slot, Store,
+    ClusterManifest, CronRunStatus, DeployStrategy, DeploymentStatus, Instance, InstanceStatus,
+    NodeStatus, Slot, Store,
 };
 use cluster_proxy::RoutingTable;
 use cluster_runtime::MemoryRuntime;
@@ -657,5 +657,92 @@ drain_seconds = 0
     assert_eq!(
         crashy_failed, 2,
         "first crash is replaced at once, the second waits for backoff"
+    );
+
+    // 14. Replicas on a node that just went silent never count as healthy capacity, so the
+    //     leader keeps serving from the outdated replica instead of draining it.
+    let rt3 = Arc::new(MemoryRuntime::new());
+    let agent3 = make_agent(
+        "node-3",
+        "10.0.3.10",
+        store.clone(),
+        rt3,
+        secrets.clone(),
+        80,
+    );
+    agent3.register_node().await.unwrap();
+    let capacity = |image: &str| {
+        ClusterManifest::parse_toml(&format!(
+            "[services.capacity]\nimage = \"{image}\"\nreplicas = 1\ndrain_seconds = 0\n"
+        ))
+        .unwrap()
+        .services["capacity"]
+            .clone()
+    };
+    let (old_svc, _) = store
+        .apply_service("capacity", &capacity("ecr/cap:v1"))
+        .await
+        .unwrap();
+    let (new_svc, _) = store
+        .apply_service("capacity", &capacity("ecr/cap:v2"))
+        .await
+        .unwrap();
+    let place = |id: &str, node: &str, svc: &cluster_core::Service| Instance {
+        id: id.into(),
+        service_name: "capacity".into(),
+        node_id: node.into(),
+        slot: Slot::Blue,
+        generation: svc.desired_generation,
+        image: svc.image.clone(),
+        config_hash: svc.config_hash.clone(),
+        secrets_digest: String::new(),
+        host_port: Some(4000),
+        container_id: Some(format!("c-{id}")),
+        status: InstanceStatus::Healthy,
+        exit_reason: None,
+        exit_code: None,
+        log_tail: None,
+        drain_started_at: None,
+        started_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    store
+        .insert_instance(&place("cap-old", "node-2", &old_svc))
+        .await
+        .unwrap();
+    store
+        .insert_instance(&place("cap-new", "node-3", &new_svc))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE nodes SET last_heartbeat_at = now() - interval '1 minute' WHERE id = 'node-3'",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    // A fresh leader checks for stale nodes on its first tick.
+    sqlx::query("DELETE FROM leases WHERE name = 'leader'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let leader = make_agent(
+        "node-4",
+        "10.0.4.10",
+        store.clone(),
+        Arc::new(MemoryRuntime::new()),
+        secrets.clone(),
+        80,
+    );
+    leader.register_node().await.unwrap();
+    leader.reconcile_once().await.unwrap();
+    let status_of = |id: &'static str| {
+        let store = store.clone();
+        async move { store.get_instance(id).await.unwrap().unwrap().status }
+    };
+    assert_eq!(status_of("cap-new").await, InstanceStatus::Failed);
+    assert_eq!(
+        status_of("cap-old").await,
+        InstanceStatus::Healthy,
+        "the only replica left serving must not be drained"
     );
 }

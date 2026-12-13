@@ -1220,6 +1220,31 @@ impl Store {
         Ok((row.get("failures"), row.get("since_last")))
     }
 
+    /// The earliest instance of `generation` that failed for a reason the new config can be
+    /// blamed for (losing a node never counts), or `None` if it has not failed.
+    pub async fn first_generation_failure(
+        &self,
+        service_name: &str,
+        generation: i64,
+    ) -> anyhow::Result<Option<Instance>> {
+        let row = sqlx::query(
+            r#"
+            SELECT * FROM instances
+            WHERE service_name = $1
+              AND generation = $2
+              AND status = 'failed'
+              AND exit_reason IS DISTINCT FROM 'node_offline'
+            ORDER BY updated_at
+            LIMIT 1
+            "#,
+        )
+        .bind(service_name)
+        .bind(generation)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(row_to_instance).transpose()
+    }
+
     pub async fn list_instances(
         &self,
         service_name: Option<&str>,

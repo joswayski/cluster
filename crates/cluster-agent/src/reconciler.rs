@@ -455,7 +455,9 @@ impl Agent {
             .iter()
             .map(|n| (n.id.as_str(), n.status))
             .collect();
-        for node_id in &offline {
+        // Nodes that went silent are gone for this pass too, so their instances (failed
+        // below) never count toward a service's healthy capacity.
+        for node_id in offline.iter().chain(&stale.lost_while_draining) {
             node_status.insert(node_id.as_str(), NodeStatus::Offline);
         }
 
@@ -463,8 +465,7 @@ impl Agent {
         // replacements schedule immediately.
         for inst in &snapshot.instances {
             if inst.status.is_live()
-                && (node_status.get(inst.node_id.as_str()) == Some(&NodeStatus::Offline)
-                    || stale.lost_while_draining.contains(&inst.node_id))
+                && node_status.get(inst.node_id.as_str()) == Some(&NodeStatus::Offline)
             {
                 self.store
                     .finish_instance(
@@ -549,23 +550,27 @@ impl Agent {
             _ => svc.active_slot,
         };
 
+        // Instances on offline nodes were just failed above; the snapshot predates that.
         let all_live: Vec<&Instance> = snapshot
             .instances
             .iter()
-            .filter(|i| i.service_name == svc.name && i.status.is_live())
+            .filter(|i| {
+                i.service_name == svc.name
+                    && i.status.is_live()
+                    && node_status.get(i.node_id.as_str()) != Some(&NodeStatus::Offline)
+            })
             .collect();
 
         // Check for automatic rollback on active deployments.
         if let Some(dep) = active_dep
             && dep.status == DeploymentStatus::InProgress
         {
-            let recent_all = self.store.list_instances(Some(&svc.name), false).await?;
             // Losing a node is not the new image's fault, so it never triggers a rollback.
-            let failed_for_gen = recent_all.iter().find(|i| {
-                i.generation == dep.generation
-                    && i.status == InstanceStatus::Failed
-                    && i.exit_reason.as_deref() != Some("node_offline")
-            });
+            let failed_for_gen = self
+                .store
+                .first_generation_failure(&svc.name, dep.generation)
+                .await?;
+            let failed_for_gen = failed_for_gen.as_ref();
             let timed_out = Utc::now() - dep.created_at
                 > Duration::seconds(i64::from(svc.deploy_timeout_seconds));
 
