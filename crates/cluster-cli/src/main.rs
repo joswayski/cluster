@@ -89,6 +89,14 @@ struct JoinArgs {
     /// Cloudflare Access application AUD tag for Admin UI auth
     #[arg(long, env = "CLUSTER_UI_CF_ACCESS_AUD")]
     ui_cf_access_aud: Option<String>,
+    /// Cloudflare Access team domain (e.g. `myteam.cloudflareaccess.com`); when set, only
+    /// Admin UI tokens issued by this team are accepted
+    #[arg(long, env = "CLUSTER_UI_CF_ACCESS_TEAM")]
+    ui_cf_access_team: Option<String>,
+    /// Secret that enables `X-Cluster-Slot` blue-green previews: requests must also send it
+    /// as `X-Cluster-Preview-Token`. Without it, previews are off
+    #[arg(long, env = "CLUSTER_PREVIEW_TOKEN")]
+    preview_token: Option<String>,
     /// Use in-memory mock runtime & secrets (for local dry runs without Podman/AWS)
     #[arg(long)]
     dev_memory: bool,
@@ -305,6 +313,8 @@ async fn async_main() -> anyhow::Result<()> {
                 axiom_dataset,
                 ui_cf_access_email,
                 ui_cf_access_aud,
+                ui_cf_access_team,
+                preview_token,
                 dev_memory,
                 print_systemd,
             } = *args;
@@ -374,10 +384,11 @@ async fn async_main() -> anyhow::Result<()> {
 
             let ui_cf_access = match (ui_cf_access_email, ui_cf_access_aud) {
                 (Some(email), Some(aud)) if !email.trim().is_empty() && !aud.trim().is_empty() => {
-                    Some(CfAccessConfig {
-                        allowed_email: email.trim().to_string(),
-                        aud: aud.trim().to_string(),
-                    })
+                    Some(CfAccessConfig::new(
+                        email.trim().to_string(),
+                        aud.trim().to_string(),
+                        ui_cf_access_team,
+                    ))
                 }
                 _ => None,
             };
@@ -399,6 +410,7 @@ async fn async_main() -> anyhow::Result<()> {
                 admin_bind,
                 admin_token: cli.admin_token,
                 ui_cf_access,
+                preview_token: preview_token.filter(|t| !t.is_empty()),
                 axiom_token,
                 axiom_dataset,
             };
@@ -836,7 +848,7 @@ async fn dispatch_db_command(
                 })?;
             let (mut ws_tx, mut ws_rx) = ws.split();
 
-            let read_task = tokio::spawn(async move {
+            let mut read_task = tokio::spawn(async move {
                 let mut stdout = tokio::io::stdout();
                 while let Some(Ok(msg)) = ws_rx.next().await {
                     match msg {
@@ -854,12 +866,17 @@ async fn dispatch_db_command(
                 }
             });
 
-            let write_task = tokio::spawn(async move {
+            let mut write_task = tokio::spawn(async move {
                 let mut stdin = tokio::io::stdin();
                 let mut buf = [0u8; 1024];
                 loop {
                     match stdin.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => {
+                            // Tell the node stdin ended (an empty message), so a command fed
+                            // from a pipe sees EOF and its remaining output still arrives.
+                            let _ = ws_tx.send(Message::Binary(Vec::new().into())).await;
+                            break;
+                        }
                         Ok(n) => {
                             if ws_tx
                                 .send(Message::Binary(buf[..n].to_vec().into()))
@@ -874,8 +891,10 @@ async fn dispatch_db_command(
             });
 
             tokio::select! {
-                _ = read_task => {},
-                _ = write_task => {},
+                _ = &mut read_task => write_task.abort(),
+                _ = &mut write_task => {
+                    let _ = read_task.await;
+                }
             }
         }
         Commands::Inspect { service } => {
@@ -1053,8 +1072,18 @@ async fn dispatch_db_command(
                 if let Some(tok) = admin_token {
                     req = req.bearer_auth(tok);
                 }
-                let resp = admin_response(req.send().await?, admin_token).await?;
-                println!("{}", resp.text().await?);
+                let resp = req.send().await?;
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Err(anyhow!("cron job '{name}' not found"));
+                }
+                let body: serde_json::Value =
+                    admin_response(resp, admin_token).await?.json().await?;
+                if body["started"].as_bool() != Some(true) {
+                    return Err(anyhow!(
+                        "cron job '{name}' did not start: a previous run is still active and its concurrency policy forbids overlap"
+                    ));
+                }
+                println!("Started cron job '{name}' on {}.", target.id);
             }
             CronAction::Suspend { name } => {
                 if !store.set_cron_suspended(&name, true).await? {
@@ -1157,8 +1186,21 @@ async fn resolve_target_instance(
     Ok((inst, node))
 }
 
+/// How long `--wait` waits for a rollout: the service's deploy timeout (after which the
+/// leader rolls back or fails it) plus a drain per replica and some slack.
+async fn rollout_wait_budget(store: &Store, service: &str) -> anyhow::Result<std::time::Duration> {
+    let svc = store
+        .get_service(service)
+        .await?
+        .ok_or_else(|| anyhow!("service '{service}' not found"))?;
+    let secs = i64::from(svc.deploy_timeout_seconds)
+        + i64::from(svc.drain_seconds) * i64::from(svc.replicas.max(1))
+        + 60;
+    Ok(std::time::Duration::from_secs(secs.max(60) as u64))
+}
+
 async fn wait_for_service_rollout(store: &Store, service: &str) -> anyhow::Result<()> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let deadline = std::time::Instant::now() + rollout_wait_budget(store, service).await?;
     loop {
         if let Some(dep) = store.list_deployments(service, 1).await?.into_iter().next() {
             match dep.status {
@@ -1198,7 +1240,7 @@ async fn wait_for_service_generation(
     target_generation: i64,
     desired_replicas: i32,
 ) -> anyhow::Result<()> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let deadline = std::time::Instant::now() + rollout_wait_budget(store, service).await?;
     loop {
         let live = store.list_instances(Some(service), true).await?;
         let target_healthy = live

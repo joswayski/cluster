@@ -150,11 +150,7 @@ impl ContainerRuntime for BollardRuntime {
             ..Default::default()
         };
 
-        let container_name = format!(
-            "cluster-{}-{}",
-            spec.service_name,
-            &spec.instance_id[..8.min(spec.instance_id.len())]
-        );
+        let container_name = format!("cluster-{}-{}", spec.service_name, spec.instance_id);
         let config = Config {
             image: Some(spec.image.clone()),
             cmd: (!spec.command.is_empty()).then_some(spec.command.clone()),

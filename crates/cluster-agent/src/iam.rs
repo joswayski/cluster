@@ -35,6 +35,25 @@ struct RoleGrant {
     cached: Option<(EcsCredentialsResponse, DateTime<Utc>)>,
 }
 
+/// Points a container's AWS SDK at its own broker grant: the ECS credential URL on the
+/// AWS-SDK-allowlisted link-local IP `169.254.170.2`, its bearer token, and IMDS disabled
+/// so the SDK never falls back to the node's instance role.
+pub fn insert_container_credentials_env(
+    env: &mut std::collections::BTreeMap<String, String>,
+    broker_port: i32,
+    token: &str,
+) {
+    env.insert(
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI".to_string(),
+        format!("http://169.254.170.2:{broker_port}/v1/aws/credentials"),
+    );
+    env.insert(
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN".to_string(),
+        format!("Bearer {token}"),
+    );
+    env.insert("AWS_EC2_METADATA_DISABLED".to_string(), "true".to_string());
+}
+
 /// Per-container AWS ECS credential endpoint (`AWS_CONTAINER_CREDENTIALS_FULL_URI`).
 /// Replaces k3s OIDC + projected ServiceAccount tokens: each container gets a unique
 /// bearer token mapped strictly to its own IAM role (e.g. `production-caper-api`).
@@ -180,11 +199,16 @@ impl LocalIamBroker {
         }
     }
 
-    /// Revokes every instance-bound grant whose instance `keep` rejects.
+    /// Revokes every instance-bound grant whose instance `keep` rejects. Cron grants
+    /// (`cron-<run id>`) are kept: the cron runner revokes them when their runs finish.
     pub fn retain_instances(&self, keep: impl Fn(&str) -> bool) {
         let mut map = self.grants.lock().unwrap();
         let before = map.len();
-        map.retain(|_, g| g.instance_id.as_deref().is_none_or(&keep));
+        map.retain(|_, g| {
+            g.instance_id
+                .as_deref()
+                .is_none_or(|id| id.starts_with("cron-") || keep(id))
+        });
         if map.len() != before {
             self.persist(&map);
         }
@@ -203,8 +227,11 @@ impl LocalIamBroker {
         }
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
+        // AWS SDKs refresh container credentials once 5-15 minutes remain (botocore: 10),
+        // so hand out fresh ones 15 minutes early; otherwise every SDK call in that window
+        // comes back here for the same expiring credentials.
         if let Some((creds, exp)) = &grant.cached
-            && *exp - Duration::minutes(5) > Utc::now()
+            && *exp - Duration::minutes(15) > Utc::now()
         {
             return Ok(creds.clone());
         }

@@ -4,7 +4,7 @@ use arc_swap::ArcSwap;
 use chrono::{Duration, Utc};
 use cluster_core::{
     ClusterSnapshot, DeployStrategy, DeploymentStatus, Instance, InstanceStatus,
-    LocalSnapshotCache, Node, NodeStatus, Service, Store,
+    LocalSnapshotCache, Node, NodeStatus, Service, Store, compute_config_hash,
 };
 use cluster_proxy::RoutingTable;
 use cluster_runtime::{ContainerRuntime, ContainerSpec};
@@ -108,7 +108,12 @@ pub struct Agent {
     last_synced_hosts: Mutex<Vec<String>>,
     last_orphan_sweep: Mutex<Option<Instant>>,
     last_stale_node_check: Mutex<Option<Instant>>,
+    /// When this node last confirmed the leader lease (taken before the query was sent).
+    leader_confirmed_at: Mutex<Option<Instant>>,
     instance_iam_tokens: Mutex<HashMap<String, String>>,
+    /// Draining instances whose stop runs in the background, so a slow SIGTERM grace
+    /// period never stalls this node's reconcile loop and routing-table refresh.
+    stopping: Arc<Mutex<HashSet<String>>>,
     image_pulls: Mutex<HashMap<String, PullReceiver>>,
 }
 
@@ -187,7 +192,9 @@ impl Agent {
             last_synced_hosts: Mutex::new(Vec::new()),
             last_orphan_sweep: Mutex::new(None),
             last_stale_node_check: Mutex::new(None),
+            leader_confirmed_at: Mutex::new(None),
             instance_iam_tokens: Mutex::new(HashMap::new()),
+            stopping: Arc::new(Mutex::new(HashSet::new())),
             image_pulls: Mutex::new(HashMap::new()),
         }
     }
@@ -255,13 +262,10 @@ impl Agent {
     /// 2) If this node acquires the short Postgres leader lease, run cluster placement,
     ///    rollout state machine, auto-rollback, and stale-node detection
     /// 3) Reconcile every local instance assigned to this node (start, probe, drain -> SIGTERM)
-    pub async fn reconcile_once(&self) -> anyhow::Result<ClusterSnapshot> {
+    pub async fn reconcile_once(&self) -> anyhow::Result<Arc<ClusterSnapshot>> {
         let snapshot = self.refresh_snapshot(false).await?;
 
-        let is_leader = self
-            .store
-            .try_acquire_lease("leader", &self.config.node_id, Duration::seconds(15))
-            .await?;
+        let is_leader = self.hold_leader_lease().await?;
 
         let leader_mutated = if is_leader {
             self.reconcile_as_leader(&snapshot).await?
@@ -284,15 +288,37 @@ impl Agent {
         }
     }
 
-    pub async fn refresh_snapshot(&self, force: bool) -> anyhow::Result<ClusterSnapshot> {
+    /// Confirms or takes the 15s leader lease. A lease this node confirmed less than 5s
+    /// ago is still valid for 10s, so the leader writes it every 5s instead of every tick.
+    async fn hold_leader_lease(&self) -> anyhow::Result<bool> {
+        const RECONFIRM_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+        if self
+            .leader_confirmed_at
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < RECONFIRM_AFTER)
+        {
+            return Ok(true);
+        }
+        let asked_at = Instant::now();
+        let held = self
+            .store
+            .try_acquire_lease("leader", &self.config.node_id, Duration::seconds(15))
+            .await;
+        *self.leader_confirmed_at.lock().unwrap() = matches!(held, Ok(true)).then_some(asked_at);
+        held
+    }
+
+    pub async fn refresh_snapshot(&self, force: bool) -> anyhow::Result<Arc<ClusterSnapshot>> {
         let rev = self.store.get_revision().await?;
         let last = *self.last_revision.lock().unwrap();
         if !force && rev == last {
             if let Some(cached) = self.last_snapshot.lock().unwrap().clone() {
-                return Ok((*cached).clone());
+                return Ok(cached);
             }
             if let Ok(Some(cached)) = self.snapshot_cache.load() {
-                *self.last_snapshot.lock().unwrap() = Some(Arc::new(cached.clone()));
+                let cached = Arc::new(cached);
+                *self.last_snapshot.lock().unwrap() = Some(cached.clone());
                 return Ok(cached);
             }
         }
@@ -319,8 +345,9 @@ impl Agent {
             warn!(error = %err, "failed to sync /etc/hosts in running containers");
         }
 
-        *self.last_snapshot.lock().unwrap() = Some(Arc::new(snapshot.clone()));
+        let snapshot = Arc::new(snapshot);
         *self.last_revision.lock().unwrap() = snapshot.revision;
+        *self.last_snapshot.lock().unwrap() = Some(snapshot.clone());
         Ok(snapshot)
     }
 
@@ -388,6 +415,13 @@ impl Agent {
             .into_iter()
             .map(|job| job.image)
             .collect();
+        // Live instances can run another image than their service mid-rollout or after a
+        // rollback.
+        if let Some(snapshot) = self.latest_snapshot() {
+            for inst in snapshot.instances.iter().filter(|i| i.status.is_live()) {
+                keep.insert(inst.image.clone());
+            }
+        }
         for svc in services {
             keep.insert(svc.image);
             if let Some(prev) = svc.previous_image {
@@ -497,25 +531,18 @@ impl Agent {
 
         // Fetch all active deployments in ONE Postgres query instead of N per-service queries.
         let active_deployments = self.store.list_active_deployments().await?;
-        let mut last_lease_check = Instant::now();
 
         for svc in &snapshot.services {
-            // Re-confirm leader lease mid-loop only if >5s elapsed since our last renewal
-            // (our lease TTL is 15s, so normal sub-10ms loops need 0 extra lease writes).
-            if last_lease_check.elapsed() >= std::time::Duration::from_secs(5) {
-                if !self
-                    .store
-                    .try_acquire_lease("leader", &self.config.node_id, Duration::seconds(15))
-                    .await?
-                {
-                    warn!(
-                        node = %self.config.node_id,
-                        service = %svc.name,
-                        "lost leader lease mid-reconcile; yielding immediately"
-                    );
-                    return Ok(mutated);
-                }
-                last_lease_check = Instant::now();
+            // Re-confirm the lease before each service once 5s passed since it was last
+            // confirmed (measured from that query, not from the start of this loop), so a
+            // slow tick can never act on a lease that already expired.
+            if !self.hold_leader_lease().await? {
+                warn!(
+                    node = %self.config.node_id,
+                    service = %svc.name,
+                    "lost leader lease mid-reconcile; yielding immediately"
+                );
+                return Ok(mutated);
             }
             if self
                 .reconcile_service_as_leader(
@@ -545,6 +572,9 @@ impl Agent {
         load_by_node: &mut HashMap<String, usize>,
     ) -> anyhow::Result<bool> {
         let mut mutated = false;
+        // A deployment committed after this tick's snapshot belongs to a newer generation than
+        // the service we see; acting on it would judge (or "succeed") the old generation.
+        let active_dep = active_dep.filter(|d| d.generation <= svc.desired_generation);
         let target_slot = match (active_dep, svc.strategy) {
             (Some(dep), DeployStrategy::BlueGreen) => dep.target_slot,
             _ => svc.active_slot,
@@ -573,12 +603,41 @@ impl Agent {
             let failed_for_gen = failed_for_gen.as_ref();
             let timed_out = Utc::now() - dep.created_at
                 > Duration::seconds(i64::from(svc.deploy_timeout_seconds));
+            let reason = failed_for_gen
+                .and_then(|f| f.exit_reason.clone())
+                .unwrap_or_else(|| "deploy_timeout".to_string());
+            let log_tail = failed_for_gen.and_then(|f| f.log_tail.clone());
+
+            // A first deploy has nothing to roll back to: once it times out, close it as
+            // failed instead of leaving it `in_progress` (and `--wait` blocked) forever.
+            if svc.previous_image.is_none() && timed_out {
+                warn!(service = %svc.name, reason = %reason, "first deployment failed with nothing to roll back to");
+                self.store
+                    .update_deployment_status(
+                        dep.id,
+                        DeploymentStatus::Failed,
+                        Some(&reason),
+                        log_tail.as_deref(),
+                    )
+                    .await?;
+                let _ = self
+                    .store
+                    .record_event(
+                        "deploy.failed",
+                        Some(&svc.name),
+                        Some(&self.config.node_id),
+                        None,
+                        &format!(
+                            "Deployment #{} failed ({reason}); nothing to roll back to",
+                            dep.id
+                        ),
+                        json!({ "deployment_id": dep.id, "reason": reason }),
+                    )
+                    .await;
+                return Ok(true);
+            }
 
             if (failed_for_gen.is_some() || timed_out) && svc.previous_image.is_some() {
-                let reason = failed_for_gen
-                    .and_then(|f| f.exit_reason.clone())
-                    .unwrap_or_else(|| "deploy_timeout".to_string());
-                let log_tail = failed_for_gen.and_then(|f| f.log_tail.clone());
                 warn!(service = %svc.name, reason = %reason, "auto-rolling back failed deployment");
 
                 // Drain any broken instances belonging to the failed generation.
@@ -647,7 +706,7 @@ impl Agent {
         };
         if let Some(wait) = backoff {
             tracing::debug!(service = %svc.name, wait_secs = wait, "delaying replacement of crashing instances");
-        } else if missing > 0 {
+        } else if missing > 0 && self.dependencies_ready(svc, &all_live, snapshot) {
             // Rolling updates surge one instance at a time when existing healthy replicas serve traffic.
             let surge_limit =
                 if svc.strategy == DeployStrategy::Rolling && desired_starting_count > 0 {
@@ -674,25 +733,15 @@ impl Agent {
                     load_by_node,
                     svc.spread_across_nodes,
                 ) {
-                    let inst = Instance {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        service_name: svc.name.clone(),
-                        node_id: chosen_node.clone(),
-                        slot: target_slot,
-                        generation: svc.desired_generation,
-                        image: svc.image.clone(),
-                        config_hash: svc.config_hash.clone(),
-                        secrets_digest: svc.secrets_digest.clone(),
-                        host_port: None,
-                        container_id: None,
-                        status: InstanceStatus::Starting,
-                        exit_reason: None,
-                        exit_code: None,
-                        log_tail: None,
-                        drain_started_at: None,
-                        started_at: Utc::now(),
-                        updated_at: Utc::now(),
-                    };
+                    let inst = new_instance(
+                        &svc.name,
+                        &chosen_node,
+                        target_slot,
+                        svc.desired_generation,
+                        &svc.image,
+                        &svc.config_hash,
+                        &svc.secrets_digest,
+                    );
                     self.store.insert_instance(&inst).await?;
                     mutated = true;
                     *existing_nodes_for_svc
@@ -732,8 +781,30 @@ impl Agent {
                     )
                     .await;
             }
+            // Keep the live slot at full strength while the new slot waits for cutover: if one
+            // of its instances crashes or its node dies, nothing else would replace it and
+            // the service could be left with no traffic-serving instance until promotion.
+            if self
+                .refill_active_slot(svc, dep, &all_live, ready_nodes, node_status, load_by_node)
+                .await?
+            {
+                mutated = true;
+            }
             // Do NOT drain active_slot while awaiting cutover!
             return Ok(mutated);
+        }
+
+        // 3a. Starting instances of an older generation, config or slot carry no traffic and
+        // would otherwise block the rollout from ever completing: drain them right away.
+        for inst in all_live.iter().filter(|i| {
+            i.status == InstanceStatus::Starting
+                && (i.generation != svc.desired_generation
+                    || i.config_hash != svc.config_hash
+                    || i.slot != target_slot)
+        }) {
+            self.store.start_instance_drain(&inst.id).await?;
+            mutated = true;
+            info!(service = %svc.name, instance = %inst.id, "draining outdated starting instance");
         }
 
         // 3. Drain outdated, excess, or draining-node instances ONLY when enough healthy replacements exist.
@@ -804,6 +875,137 @@ impl Agent {
                 .await;
         }
 
+        Ok(mutated)
+    }
+
+    /// Whether every `depends_on` service has a healthy instance. Only gates a service
+    /// that has no healthy instance itself (first start or full recovery), so existing
+    /// replicas are never held back. Dependencies that are unknown or scaled to zero
+    /// never block.
+    fn dependencies_ready(
+        &self,
+        svc: &Service,
+        all_live: &[&Instance],
+        snapshot: &ClusterSnapshot,
+    ) -> bool {
+        if svc.depends_on.is_empty() || all_live.iter().any(|i| i.status == InstanceStatus::Healthy)
+        {
+            return true;
+        }
+        svc.depends_on.iter().all(|dep| {
+            let wanted = snapshot
+                .services
+                .iter()
+                .find(|s| &s.name == dep)
+                .is_some_and(|s| s.replicas > 0);
+            !wanted
+                || snapshot
+                    .instances
+                    .iter()
+                    .any(|i| &i.service_name == dep && i.status == InstanceStatus::Healthy)
+        })
+    }
+
+    /// Whether replacing failed instances of `generation` must wait (see
+    /// `crash_backoff_remaining`).
+    async fn in_crash_backoff(&self, service: &str, generation: i64) -> anyhow::Result<bool> {
+        let (failures, since_last) = self
+            .store
+            .recent_instance_failures(service, generation, Duration::seconds(CRASH_WINDOW_SECS))
+            .await?;
+        Ok(crash_backoff_remaining(failures, since_last).is_some())
+    }
+
+    /// Blue-green: while a deployment waits on its inactive slot, replaces missing
+    /// instances of the live (active) slot with the image they were running.
+    async fn refill_active_slot(
+        &self,
+        svc: &Service,
+        dep: &cluster_core::Deployment,
+        all_live: &[&Instance],
+        ready_nodes: &[&Node],
+        node_status: &HashMap<&str, NodeStatus>,
+        load_by_node: &mut HashMap<String, usize>,
+    ) -> anyhow::Result<bool> {
+        let serving: Vec<&Instance> = all_live
+            .iter()
+            .copied()
+            .filter(|i| {
+                i.slot == svc.active_slot
+                    && i.status != InstanceStatus::Draining
+                    && node_status.get(i.node_id.as_str()) == Some(&NodeStatus::Ready)
+            })
+            .collect();
+        let missing = svc.replicas - serving.len() as i32;
+        if missing <= 0 {
+            return Ok(false);
+        }
+        // Containers start from the current service config with the instance's image, so a
+        // copy only matches the instances it replaces when the deployment changed the image
+        // alone. Copy a surviving instance when its config hash proves that; with none left,
+        // fall back to the deployment's source image.
+        let hash_with_current_config = |image: &str| {
+            compute_config_hash(
+                image,
+                svc.container_port,
+                &svc.command,
+                &svc.env,
+                &svc.secret_refs,
+                &svc.secrets_digest,
+                svc.iam_role_arn.as_deref(),
+                svc.memory_mb,
+                svc.cpu_weight,
+                svc.scratch_mb,
+            )
+        };
+        let (image, generation, config_hash, secrets_digest) = match serving.first() {
+            Some(t) if t.config_hash == hash_with_current_config(&t.image) => (
+                t.image.clone(),
+                t.generation,
+                t.config_hash.clone(),
+                t.secrets_digest.clone(),
+            ),
+            Some(_) => return Ok(false),
+            None => match &dep.from_image {
+                Some(from) => (
+                    from.clone(),
+                    dep.generation - 1,
+                    hash_with_current_config(from),
+                    svc.secrets_digest.clone(),
+                ),
+                None => return Ok(false),
+            },
+        };
+        // Replacements that keep crashing back off like any other crash loop.
+        if self.in_crash_backoff(&svc.name, generation).await? {
+            return Ok(false);
+        }
+        let mut on_node: HashMap<String, usize> = HashMap::new();
+        for inst in &serving {
+            *on_node.entry(inst.node_id.clone()).or_default() += 1;
+        }
+        let mut mutated = false;
+        for _ in 0..missing {
+            let Some(node) =
+                choose_node(ready_nodes, &on_node, load_by_node, svc.spread_across_nodes)
+            else {
+                break;
+            };
+            let inst = new_instance(
+                &svc.name,
+                &node,
+                svc.active_slot,
+                generation,
+                &image,
+                &config_hash,
+                &secrets_digest,
+            );
+            self.store.insert_instance(&inst).await?;
+            *on_node.entry(node.clone()).or_default() += 1;
+            *load_by_node.entry(node.clone()).or_default() += 1;
+            mutated = true;
+            warn!(service = %svc.name, instance = %inst.id, node = %node, slot = %svc.active_slot.as_str(), "replaced a missing live-slot instance during blue-green rollout");
+        }
         Ok(mutated)
     }
 
@@ -977,18 +1179,11 @@ impl Agent {
                     let token = self
                         .iam
                         .issue_token_for_instance(&inst.id, &svc.name, role_arn);
-                    env.insert(
-                        "AWS_CONTAINER_CREDENTIALS_FULL_URI".to_string(),
-                        format!(
-                            "http://169.254.170.2:{}/v1/aws/credentials",
-                            self.config.iam_broker_port
-                        ),
+                    crate::iam::insert_container_credentials_env(
+                        &mut env,
+                        self.config.iam_broker_port,
+                        &token,
                     );
-                    env.insert(
-                        "AWS_CONTAINER_AUTHORIZATION_TOKEN".to_string(),
-                        format!("Bearer {token}"),
-                    );
-                    env.insert("AWS_EC2_METADATA_DISABLED".to_string(), "true".to_string());
                     self.instance_iam_tokens
                         .lock()
                         .unwrap()
@@ -1226,26 +1421,44 @@ impl Agent {
         if Utc::now() - drain_started < required_wait {
             return Ok(false);
         }
-
-        if let Some(cid) = &inst.container_id {
-            let _ = self
-                .runtime
-                .stop_and_remove(cid, i64::from(svc.drain_seconds).max(1))
-                .await;
+        if !self.stopping.lock().unwrap().insert(inst.id.clone()) {
+            return Ok(false);
         }
-        self.cleanup_instance_local_state(&inst.id);
 
-        self.store
-            .finish_instance(
-                &inst.id,
-                InstanceStatus::Stopped,
-                Some("drained"),
-                Some(0),
-                None,
-            )
-            .await?;
-        info!(service = %svc.name, instance = %inst.id, "finished sequential drain and stopped container");
-        Ok(true)
+        // SIGTERM plus the grace period can take `drain_seconds`; run it in the background
+        // so this node keeps refreshing routes and probing instances meanwhile. Its IAM
+        // grant outlives SIGTERM so the app can still use AWS while shutting down.
+        let runtime = self.runtime.clone();
+        let store = self.store.clone();
+        let iam = self.iam.clone();
+        let stopping = self.stopping.clone();
+        let token = self.instance_iam_tokens.lock().unwrap().remove(&inst.id);
+        let scratch = format!("{}/{}", self.config.scratch_root, inst.id);
+        let grace = i64::from(svc.drain_seconds).max(1);
+        let (cid, id, service) = (inst.container_id.clone(), inst.id.clone(), svc.name.clone());
+        tokio::spawn(async move {
+            if let Some(cid) = &cid {
+                let _ = runtime.stop_and_remove(cid, grace).await;
+            }
+            if let Some(token) = token {
+                iam.revoke_token(&token);
+            }
+            iam.revoke_by_instance(&id);
+            let _ = tokio::fs::remove_dir_all(&scratch).await;
+            match store
+                .finish_instance(&id, InstanceStatus::Stopped, Some("drained"), Some(0), None)
+                .await
+            {
+                Ok(()) => {
+                    info!(service = %service, instance = %id, "finished sequential drain and stopped container")
+                }
+                Err(err) => {
+                    warn!(instance = %id, error = %err, "failed to record drained instance")
+                }
+            }
+            stopping.lock().unwrap().remove(&id);
+        });
+        Ok(false)
     }
 
     /// Revokes the instance's IAM grant and deletes its scratch dir once its container is gone.
@@ -1256,6 +1469,36 @@ impl Agent {
         // Also revoke any persisted grant for this instance_id across agent restarts.
         self.iam.revoke_by_instance(instance_id);
         let _ = std::fs::remove_dir_all(format!("{}/{}", self.config.scratch_root, instance_id));
+    }
+}
+
+fn new_instance(
+    service_name: &str,
+    node_id: &str,
+    slot: cluster_core::Slot,
+    generation: i64,
+    image: &str,
+    config_hash: &str,
+    secrets_digest: &str,
+) -> Instance {
+    Instance {
+        id: uuid::Uuid::new_v4().to_string(),
+        service_name: service_name.to_string(),
+        node_id: node_id.to_string(),
+        slot,
+        generation,
+        image: image.to_string(),
+        config_hash: config_hash.to_string(),
+        secrets_digest: secrets_digest.to_string(),
+        host_port: None,
+        container_id: None,
+        status: InstanceStatus::Starting,
+        exit_reason: None,
+        exit_code: None,
+        log_tail: None,
+        drain_started_at: None,
+        started_at: Utc::now(),
+        updated_at: Utc::now(),
     }
 }
 

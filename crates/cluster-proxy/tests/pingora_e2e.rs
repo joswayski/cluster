@@ -2,7 +2,7 @@ use arc_swap::ArcSwap;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::http::HeaderMap;
-use axum::routing::{get, post};
+use axum::routing::get;
 use chrono::Utc;
 use cluster_core::{
     ClusterSnapshot, Instance, InstanceStatus, MatchType, Node, NodeStatus, Route, Slot,
@@ -36,7 +36,21 @@ async fn spawn_http_backend(label: &'static str) -> u16 {
         )
         .route(
             "/api/echo",
-            post(move |body: String| async move { format!("{label}:{body}") }),
+            get(move |headers: HeaderMap| async move {
+                let header = |name: &str| {
+                    headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                format!(
+                    "{label}|host={}|preview={}",
+                    header("host"),
+                    header("x-cluster-preview-token")
+                )
+            })
+            .post(move |body: String| async move { format!("{label}:{body}") }),
         )
         .route(
             "/api/chat/events",
@@ -164,6 +178,28 @@ fn build_snapshot(
                 green_weight: 0,
                 preserve_host: true,
             },
+            // Upstream sees its own address as Host.
+            Route {
+                id: 3,
+                host: "raw.test".into(),
+                path: "/".into(),
+                match_type: MatchType::Prefix,
+                service_name: "caper-api".into(),
+                blue_weight,
+                green_weight,
+                preserve_host: false,
+            },
+            // Matches, but the service has no healthy instances: 503.
+            Route {
+                id: 4,
+                host: "ghost.test".into(),
+                path: "/".into(),
+                match_type: MatchType::Prefix,
+                service_name: "ghost".into(),
+                blue_weight: 100,
+                green_weight: 0,
+                preserve_host: true,
+            },
         ],
     }
 }
@@ -198,6 +234,7 @@ async fn pingora_routes_headers_websockets_preview_and_atomic_blue_green_flip() 
                 "node-1".into(),
                 table,
                 metrics,
+                Some("preview-secret".into()),
             );
         });
     }
@@ -231,15 +268,55 @@ async fn pingora_routes_headers_websockets_preview_and_atomic_blue_green_flip() 
     }
     assert!(ready, "Pingora proxy did not become ready in time");
 
-    // Preview green slot using X-Cluster-Slot header BEFORE cutover.
+    // Preview green slot BEFORE cutover: X-Cluster-Slot needs the preview token.
+    let echo_url = format!("http://127.0.0.1:{proxy_port}/api/echo");
     let preview = client
-        .get(&url)
+        .get(&echo_url)
         .header("Host", "caper.chat")
-        .header("X-Cluster-Slot", "green")
+        .header("X-Cluster-Slot", "GREEN")
+        .header("X-Cluster-Preview-Token", "preview-secret")
         .send()
         .await
         .unwrap();
-    assert_eq!(preview.text().await.unwrap(), "green-v2|auth=|media=");
+    // Token is stripped before reaching the upstream; Host is preserved.
+    assert_eq!(
+        preview.text().await.unwrap(),
+        "green-v2|host=caper.chat|preview="
+    );
+
+    // Without the token (or with a wrong one), the slot header is ignored.
+    for token in [None, Some("wrong-secret")] {
+        let mut req = client
+            .get(&url)
+            .header("Host", "caper.chat")
+            .header("X-Cluster-Slot", "green");
+        if let Some(token) = token {
+            req = req.header("X-Cluster-Preview-Token", token);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.text().await.unwrap(), "blue-v1|auth=|media=");
+    }
+
+    // preserve_host = false: the upstream sees its own address as Host.
+    let raw = client
+        .get(&echo_url)
+        .header("Host", "raw.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        raw.text().await.unwrap(),
+        format!("blue-v1|host=127.0.0.1:{blue_port}|preview=")
+    );
+
+    // A matched route with no healthy upstream is a counted 503.
+    let ghost = client
+        .get(&url)
+        .header("Host", "ghost.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ghost.status(), 503);
 
     // Exact path /api/chat/events upgrades WebSocket through Pingora to caper-gateway!
     let mut ws_req = format!("ws://127.0.0.1:{proxy_port}/api/chat/events")
@@ -256,6 +333,8 @@ async fn pingora_routes_headers_websockets_preview_and_atomic_blue_green_flip() 
     .unwrap();
     let reply = ws.next().await.unwrap().unwrap().into_text().unwrap();
     assert_eq!(reply.as_str(), "gw-echo:hello-caper");
+    ws.close(None).await.unwrap();
+    drop(ws);
 
     // Atomic blue-green flip + mark blue Draining via ArcSwap (zero downtime!).
     let flipped = build_snapshot(
@@ -289,6 +368,23 @@ async fn pingora_routes_headers_websockets_preview_and_atomic_blue_green_flip() 
     // Metrics recorded per route.
     let snap = metrics.snapshot();
     assert!(snap.get("caper.chat/api").map(|s| s.requests).unwrap_or(0) >= 6);
+    let ghost = &snap["ghost.test/"];
+    assert_eq!((ghost.requests, ghost.status_5xx), (1, 1));
+
+    // The WebSocket session is logged once it ends: a success, not a 5xx.
+    let mut ws_stats = None;
+    for _ in 0..40 {
+        if let Some(s) = metrics.snapshot().get("caper.chat/api/chat/events") {
+            ws_stats = Some(s.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let ws_stats = ws_stats.expect("WebSocket request was not recorded");
+    assert_eq!(ws_stats.requests, 1);
+    assert_eq!(ws_stats.status_2xx, 1);
+    assert_eq!(ws_stats.status_5xx, 0);
+    assert_eq!(ws_stats.latency_samples, 0);
 }
 
 #[tokio::test]
@@ -324,6 +420,7 @@ async fn connect_failures_retry_every_method_on_another_backend() {
                 "node-1".into(),
                 table,
                 metrics,
+                None,
             );
         });
     }

@@ -41,6 +41,8 @@ pub struct OciRuntime {
     runc_root: PathBuf,
     http: reqwest::Client,
     pull_locks: Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    /// Cron containers whose `runc run` child this process is still waiting on.
+    cron_waiters: std::sync::Arc<Mutex<HashSet<String>>>,
     alloc_state: Mutex<AllocState>,
     next_ip_octet: AtomicU16,
     next_host_port: AtomicU16,
@@ -121,6 +123,7 @@ impl OciRuntime {
             runc_root,
             http,
             pull_locks: Mutex::new(HashMap::new()),
+            cron_waiters: std::sync::Arc::new(Mutex::new(HashSet::new())),
             alloc_state: Mutex::new(AllocState::default()),
             next_ip_octet: AtomicU16::new(max_ip_idx.saturating_add(1)),
             next_host_port: AtomicU16::new(30000),
@@ -231,28 +234,34 @@ impl OciRuntime {
         Ok(Some(format!("Bearer {token}")))
     }
 
-    async fn fetch_json(
+    /// Fetches a manifest; when `expected_digest` is set (the reference or index entry
+    /// pinned it), the raw bytes must hash to it.
+    async fn fetch_manifest(
         &self,
         url: &str,
         auth: Option<&str>,
-        accept: Option<&str>,
+        expected_digest: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
-        let mut req = self.http.get(url);
+        let mut req = self
+            .http
+            .get(url)
+            .header(reqwest::header::ACCEPT, MANIFEST_ACCEPT);
         if let Some(a) = auth {
             req = req.header(reqwest::header::AUTHORIZATION, a);
         }
-        if let Some(acc) = accept {
-            req = req.header(reqwest::header::ACCEPT, acc);
-        }
-        let resp = req
+        let body = req
             .send()
             .await
             .with_context(|| format!("GET {url}"))?
             .error_for_status()
-            .with_context(|| format!("HTTP error fetching {url}"))?;
-        resp.json()
+            .with_context(|| format!("HTTP error fetching {url}"))?
+            .bytes()
             .await
-            .with_context(|| format!("parsing JSON from {url}"))
+            .with_context(|| format!("reading {url}"))?;
+        if let Some(expected) = expected_digest {
+            verify_sha256(&body, expected).with_context(|| format!("verifying manifest {url}"))?;
+        }
+        serde_json::from_slice(&body).with_context(|| format!("parsing JSON from {url}"))
     }
 
     async fn download_blob_cached(
@@ -261,6 +270,8 @@ impl OciRuntime {
         auth: Option<&str>,
         digest: &str,
     ) -> anyhow::Result<PathBuf> {
+        // Digests become registry URL segments and local blob file names.
+        validate_digest(digest)?;
         let clean_digest = digest.replace(':', "_");
         let blob_path = self.root_dir.join("blobs").join(&clean_digest);
         if blob_path.exists() {
@@ -309,7 +320,7 @@ impl OciRuntime {
         // break every later start of this image. Verify before caching.
         let verified = written.and_then(|()| {
             let actual = format!("sha256:{}", hex_encode(&hasher.finalize()));
-            if digest.starts_with("sha256:") && actual != digest {
+            if actual != digest {
                 Err(anyhow!("blob {digest} failed verification (got {actual})"))
             } else {
                 Ok(())
@@ -340,6 +351,13 @@ impl OciRuntime {
         }
 
         let parsed = parse_image_ref(image)?;
+        // Tags cannot contain ':', so a ':' in the reference means the image pins a digest.
+        let pinned_digest = if parsed.reference.contains(':') {
+            validate_digest(&parsed.reference)?;
+            Some(parsed.reference.as_str())
+        } else {
+            None
+        };
         let auth = self.registry_auth_header(&parsed).await?;
 
         let manifest_url = format!(
@@ -347,7 +365,7 @@ impl OciRuntime {
             parsed.registry, parsed.repository, parsed.reference
         );
         let mut manifest = self
-            .fetch_json(&manifest_url, auth.as_deref(), Some(MANIFEST_ACCEPT))
+            .fetch_manifest(&manifest_url, auth.as_deref(), pinned_digest)
             .await?;
 
         // Resolve multi-arch OCI Index / Docker Manifest List to host architecture.
@@ -367,12 +385,13 @@ impl OciRuntime {
                 .ok_or_else(|| {
                     anyhow!("no linux/{target_arch} manifest found in image index for {image}")
                 })?;
+            validate_digest(chosen)?;
             let sub_url = format!(
                 "https://{}/v2/{}/manifests/{}",
                 parsed.registry, parsed.repository, chosen
             );
             manifest = self
-                .fetch_json(&sub_url, auth.as_deref(), Some(MANIFEST_ACCEPT))
+                .fetch_manifest(&sub_url, auth.as_deref(), Some(chosen))
                 .await?;
         }
 
@@ -412,14 +431,20 @@ impl OciRuntime {
         let staging_rootfs = staging.join("rootfs");
         fs::create_dir_all(&staging_rootfs)?;
         let staging_rootfs_clone = staging_rootfs.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let applied = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             for blob in layer_paths {
                 apply_oci_layer(&blob, &staging_rootfs_clone)
                     .with_context(|| format!("applying OCI layer {}", blob.display()))?;
             }
             Ok(())
         })
-        .await??;
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+        if let Err(err) = applied {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            return Err(err);
+        }
 
         fs::write(
             staging.join("config.json"),
@@ -457,8 +482,10 @@ impl OciRuntime {
                 &["link", "add", "name", BRIDGE_NAME, "type", "bridge"],
             )
             .await?;
-            run_cmd("ip", &["addr", "add", BRIDGE_CIDR, "dev", BRIDGE_NAME]).await?;
         }
+        // Always (re)apply the gateway address: a crash between `link add` and the address
+        // assignment would otherwise leave an existing bridge without one forever.
+        run_cmd("ip", &["addr", "replace", BRIDGE_CIDR, "dev", BRIDGE_NAME]).await?;
         // A bridge without an explicitly set MAC adopts the lowest MAC among its ports, so
         // adding or removing a container's veth can change the gateway's MAC. Containers
         // keep the old MAC cached and their replies vanish until ARP expires (~30s of
@@ -973,12 +1000,21 @@ impl OciRuntime {
                 .spawn()
                 .with_context(|| format!("spawning {} run for {container_id}", self.runc_bin))?;
             let exit_file = dir.join("exit_code");
+            // Until `exit_code` is written, `inspect_container` reports this container as
+            // running even after runc has already deleted its state.
+            self.cron_waiters
+                .lock()
+                .unwrap()
+                .insert(container_id.to_string());
+            let waiters = self.cron_waiters.clone();
+            let waited_id = container_id.to_string();
             tokio::spawn(async move {
                 let code = match child.wait().await {
                     Ok(status) => status.code().unwrap_or(1),
                     Err(_) => 1,
                 };
-                let _ = fs::write(&exit_file, code.to_string());
+                let _ = tokio::fs::write(&exit_file, code.to_string()).await;
+                waiters.lock().unwrap().remove(&waited_id);
             });
             return Ok(());
         }
@@ -1102,6 +1138,26 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> anyhow::Result<(String, u64)> {
     Ok((String::from_utf8_lossy(slice).into_owned(), end_pos))
 }
 
+/// Returns the last `lines` lines of a container log (continuing into the rotated
+/// `app.log.1` when `app.log` is shorter) and the end offset of `app.log`.
+fn read_container_log_tail(log_path: &Path, lines: usize) -> anyhow::Result<(Vec<String>, u64)> {
+    // Bound reads so long-lived chatty containers never OOM the agent.
+    let max_bytes = (lines as u64)
+        .saturating_mul(1024)
+        .clamp(64 * 1024, 512 * 1024);
+    let (content, end_pos) = read_log_tail(log_path, max_bytes)?;
+    let mut out: Vec<String> = content.lines().map(str::to_string).collect();
+    if out.len() < lines
+        && let Ok((older, _)) = read_log_tail(&log_path.with_file_name("app.log.1"), max_bytes)
+    {
+        let mut combined: Vec<String> = older.lines().map(str::to_string).collect();
+        combined.append(&mut out);
+        out = combined;
+    }
+    let start = out.len().saturating_sub(lines);
+    Ok((out.split_off(start), end_pos))
+}
+
 #[async_trait]
 impl ContainerRuntime for OciRuntime {
     async fn pull_image(&self, image: &str) -> anyhow::Result<()> {
@@ -1160,7 +1216,8 @@ impl ContainerRuntime for OciRuntime {
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
 
-        let (uid, gid) = resolve_user_ids(&base_rootfs, &img_cfg.user);
+        let (uid, gid) = resolve_user_ids(&base_rootfs, &img_cfg.user)
+            .with_context(|| format!("resolving USER of image '{}'", spec.image))?;
         let cwd = if img_cfg.working_dir.trim().is_empty() {
             "/".to_string()
         } else {
@@ -1175,7 +1232,11 @@ impl ContainerRuntime for OciRuntime {
             "capabilities": {
                 "bounding": ["CAP_NET_BIND_SERVICE"],
                 "effective": ["CAP_NET_BIND_SERVICE"],
-                "permitted": ["CAP_NET_BIND_SERVICE"]
+                "permitted": ["CAP_NET_BIND_SERVICE"],
+                // Inheritable + ambient so a non-root image USER keeps the capability
+                // across exec and can bind ports below 1024.
+                "inheritable": ["CAP_NET_BIND_SERVICE"],
+                "ambient": ["CAP_NET_BIND_SERVICE"]
             },
             "noNewPrivileges": true
         });
@@ -1185,34 +1246,41 @@ impl ContainerRuntime for OciRuntime {
         let upper = dir.join("upper");
         let work = dir.join("work");
         let merged = dir.join("merged");
-        fs::create_dir_all(&upper)?;
-        fs::create_dir_all(&work)?;
-        fs::create_dir_all(&merged)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
+        let mounted = async {
+            fs::create_dir_all(&upper)?;
+            fs::create_dir_all(&work)?;
+            fs::create_dir_all(&merged)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            }
 
-        // Mount instant copy-on-write overlayfs over the shared read-only base rootfs.
-        let mount_opts = format!(
-            "lowerdir={},upperdir={},workdir={}",
-            base_rootfs.display(),
-            upper.display(),
-            work.display()
-        );
-        run_cmd(
-            "mount",
-            &[
-                "-t",
-                "overlay",
-                "overlay",
-                "-o",
-                &mount_opts,
-                &merged.to_string_lossy(),
-            ],
-        )
-        .await?;
+            // Mount instant copy-on-write overlayfs over the shared read-only base rootfs.
+            let mount_opts = format!(
+                "lowerdir={},upperdir={},workdir={}",
+                base_rootfs.display(),
+                upper.display(),
+                work.display()
+            );
+            run_cmd(
+                "mount",
+                &[
+                    "-t",
+                    "overlay",
+                    "overlay",
+                    "-o",
+                    &mount_opts,
+                    &merged.to_string_lossy(),
+                ],
+            )
+            .await
+        }
+        .await;
+        if let Err(err) = mounted {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err);
+        }
 
         let (container_ip, host_port) =
             match self.allocate_ip_and_port(&spec.bind_ip, spec.container_port.is_some()) {
@@ -1329,7 +1397,7 @@ impl ContainerRuntime for OciRuntime {
 
         // Fast path: read runc's `state.json` + `/proc/<pid>/stat` with zero subprocess forks.
         // Fall back to `runc state` only when the container isn't obviously alive.
-        let running = if self.is_running_fast(container_id) {
+        let mut running = if self.is_running_fast(container_id) {
             true
         } else {
             let state = self.runc_state(container_id).await;
@@ -1339,6 +1407,16 @@ impl ContainerRuntime for OciRuntime {
                 .and_then(|v| v.as_str())
                 == Some("running")
         };
+        let exit_file = dir.join("exit_code");
+        // A cron container's `runc run` child may have exited while our waiter has not yet
+        // recorded its exit code; report it as still running until the code is on disk.
+        if !running
+            && self.cron_waiters.lock().unwrap().contains(container_id)
+            && dir.exists()
+            && !exit_file.exists()
+        {
+            running = true;
+        }
 
         let mut oom_killed = false;
         if !running && let Some(m) = &meta {
@@ -1354,13 +1432,13 @@ impl ContainerRuntime for OciRuntime {
             }
         }
 
+        // Only cron containers record an exit code; others report `None` rather than a guess.
         let exit_code = if running {
             None
         } else {
-            let recorded_exit = fs::read_to_string(dir.join("exit_code"))
+            fs::read_to_string(&exit_file)
                 .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok());
-            Some(recorded_exit.unwrap_or(1))
+                .and_then(|s| s.trim().parse::<i32>().ok())
         };
 
         Ok(ContainerInspect {
@@ -1384,6 +1462,11 @@ impl ContainerRuntime for OciRuntime {
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_secs(grace_seconds.max(1) as u64);
         while tokio::time::Instant::now() < deadline {
+            // Zero-fork check first; only ask `runc state` when the fast path is unsure.
+            if self.is_running_fast(container_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
             match self.runc_state(container_id).await {
                 Some(s) if s.get("status").and_then(|v| v.as_str()) == Some("running") => {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1434,15 +1517,10 @@ impl ContainerRuntime for OciRuntime {
         if !log_path.exists() {
             return Ok(String::new());
         }
-        // Bound reads to the last 256 KiB so long-lived chatty containers never OOM the agent.
-        let max_bytes = (lines as u64)
-            .saturating_mul(1024)
-            .clamp(64 * 1024, 512 * 1024);
-        let (content, _) =
-            tokio::task::spawn_blocking(move || read_log_tail(&log_path, max_bytes)).await??;
-        let all: Vec<&str> = content.lines().collect();
-        let start = all.len().saturating_sub(lines);
-        Ok(all[start..].join("\n"))
+        let (tail, _) =
+            tokio::task::spawn_blocking(move || read_container_log_tail(&log_path, lines))
+                .await??;
+        Ok(tail.join("\n"))
     }
 
     async fn stream_logs(
@@ -1454,19 +1532,15 @@ impl ContainerRuntime for OciRuntime {
         let log_path = self.container_dir(container_id).join("app.log");
         let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<Bytes>>(64);
         tokio::spawn(async move {
-            let max_bytes = (tail as u64)
-                .saturating_mul(1024)
-                .clamp(64 * 1024, 512 * 1024);
             let path_clone = log_path.clone();
-            let Ok(Ok((raw, mut pos))) =
-                tokio::task::spawn_blocking(move || read_log_tail(&path_clone, max_bytes)).await
+            let Ok(Ok((lines, mut pos))) =
+                tokio::task::spawn_blocking(move || read_container_log_tail(&path_clone, tail))
+                    .await
             else {
                 return;
             };
-            let lines: Vec<&str> = raw.lines().collect();
-            let start = lines.len().saturating_sub(tail);
-            if start < lines.len() {
-                let initial = format!("{}\n", lines[start..].join("\n"));
+            if !lines.is_empty() {
+                let initial = format!("{}\n", lines.join("\n"));
                 if tx.send(Ok(Bytes::from(initial))).await.is_err() {
                     return;
                 }
@@ -1491,16 +1565,21 @@ impl ContainerRuntime for OciRuntime {
                     break;
                 }
                 let mut reader = BufReader::new(f);
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line).await {
+                // Raw bytes: `read_line` fails on non-UTF-8 output without advancing `pos`,
+                // which would stall the follower on that line forever.
+                let mut line = Vec::new();
+                while let Ok(n) = reader.read_until(b'\n', &mut line).await {
                     if n == 0 {
                         break;
                     }
                     pos += n as u64;
-                    if tx.send(Ok(Bytes::from(line.clone()))).await.is_err() {
+                    if tx
+                        .send(Ok(Bytes::from(std::mem::take(&mut line))))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
-                    line.clear();
                 }
             }
         });
@@ -1563,10 +1642,37 @@ impl ContainerRuntime for OciRuntime {
                 }
             }
         });
+        // Dropping the input (the admin session ended) fires `session_closed`. A process
+        // that ignores stdin EOF, such as `tail -f`, would otherwise run forever. `runc exec`
+        // forwards SIGTERM to the process; SIGKILL would only kill runc itself.
+        let (session_guard, session_closed) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
-            while let Some(chunk) = rx.recv().await {
-                if writer.write_all(&chunk).await.is_err() {
-                    break;
+            // Ends `true` when the session's output reader is gone, `false` once the process
+            // closed its output. Owning `rx` drops it on exit so the readers never block.
+            let pump = async move {
+                while let Some(chunk) = rx.recv().await {
+                    if writer.write_all(&chunk).await.is_err() {
+                        return true;
+                    }
+                }
+                false
+            };
+            let session_gone = tokio::select! {
+                gone = pump => gone,
+                _ = session_closed => true,
+            };
+            if session_gone {
+                if let Some(pid) = child.id() {
+                    let _ = Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status()
+                        .await;
+                }
+                if tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = child.kill().await;
                 }
             }
             let _ = child.wait().await;
@@ -1574,7 +1680,10 @@ impl ContainerRuntime for OciRuntime {
 
         Ok(ExecStreams {
             output: Box::pin(reader),
-            input: Box::pin(stdin),
+            input: Box::pin(SessionInput {
+                inner: Some(stdin),
+                _guard: session_guard,
+            }),
         })
     }
 
@@ -1694,14 +1803,14 @@ impl ContainerRuntime for OciRuntime {
                 continue;
             };
             let body = format_hosts_file(&meta.container_ip, &meta.container_id, extra_hosts);
-            // Write in-place (same inode) so the container's bind-mounted `/etc/hosts` updates live.
-            if let Ok(mut f) = OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&hosts_path)
-            {
+            // Write in-place (same inode) so the container's bind-mounted `/etc/hosts` updates
+            // live. Overwrite first and trim afterwards so a concurrent lookup never sees an
+            // empty file.
+            if let Ok(mut f) = OpenOptions::new().write(true).open(&hosts_path) {
                 use std::io::Write;
-                let _ = f.write_all(body.as_bytes());
+                if f.write_all(body.as_bytes()).is_ok() {
+                    let _ = f.set_len(body.len() as u64);
+                }
             }
         }
         Ok(())
@@ -1797,6 +1906,29 @@ fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// Returns the hex part of a `sha256:<64 lowercase hex>` digest and rejects anything else,
+/// since digests become registry URL segments and local blob file names.
+fn validate_digest(digest: &str) -> anyhow::Result<&str> {
+    digest
+        .strip_prefix("sha256:")
+        .filter(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or_else(|| anyhow!("unsupported or malformed digest {digest:?}"))
+}
+
+/// Fails unless `bytes` hash to the `sha256:` digest `expected`.
+fn verify_sha256(bytes: &[u8], expected: &str) -> anyhow::Result<()> {
+    let expected_hex = validate_digest(expected)?;
+    let actual = hex_encode(&Sha256::digest(bytes));
+    if actual != expected_hex {
+        return Err(anyhow!(
+            "content hashes to sha256:{actual}, expected {expected}"
+        ));
+    }
+    Ok(())
 }
 
 fn parse_image_ref(image: &str) -> anyhow::Result<ParsedImageRef> {
@@ -1914,6 +2046,9 @@ fn extract_tar_with_whiteouts<R: Read>(
     archive.set_preserve_permissions(true);
     archive.set_preserve_ownerships(true);
     archive.set_overwrite(true);
+    let root_canon = rootfs
+        .canonicalize()
+        .with_context(|| format!("canonicalizing {}", rootfs.display()))?;
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -1929,6 +2064,9 @@ fn extract_tar_with_whiteouts<R: Read>(
         if clean.as_os_str().is_empty() {
             continue;
         }
+        // Every filesystem call below follows symlinks in intermediate components, so an
+        // earlier entry such as `x -> /` must not redirect them onto the host.
+        ensure_ancestors_inside(rootfs, &root_canon, &clean)?;
         if let Some(fname) = clean.file_name().and_then(|n| n.to_str()) {
             let parent = clean
                 .parent()
@@ -1948,6 +2086,10 @@ fn extract_tar_with_whiteouts<R: Read>(
                 continue;
             }
             if let Some(target_name) = fname.strip_prefix(".wh.") {
+                // `.wh..` / `.wh...` would name the parent or grandparent directory itself.
+                if matches!(target_name, "" | "." | "..") {
+                    return Err(anyhow!("invalid whiteout entry {}", clean.display()));
+                }
                 let victim = parent.join(target_name);
                 if victim.is_dir() && !victim.is_symlink() {
                     let _ = fs::remove_dir_all(&victim);
@@ -1958,10 +2100,8 @@ fn extract_tar_with_whiteouts<R: Read>(
             }
         }
 
+        // `unpack_in` creates missing parents itself, validating each stays inside `rootfs`.
         let dest = rootfs.join(&clean);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
         // Remove conflicting symlink/file before unpacking an updated file or dir.
         if let Ok(meta) = fs::symlink_metadata(&dest) {
             if entry_type == tar::EntryType::Directory {
@@ -1983,6 +2123,40 @@ fn extract_tar_with_whiteouts<R: Read>(
     Ok(())
 }
 
+/// Fails if any existing ancestor directory of `rel` (relative to `rootfs`) resolves through
+/// a symlink to a location outside `root_canon`. The final component is not checked: callers
+/// only `lstat`/unlink it and never follow it.
+fn ensure_ancestors_inside(rootfs: &Path, root_canon: &Path, rel: &Path) -> anyhow::Result<()> {
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    let mut current = rootfs.to_path_buf();
+    for comp in parent.components() {
+        current.push(comp);
+        match fs::symlink_metadata(&current) {
+            // Non-symlinks inside an already-validated directory stay inside it.
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let resolved = fs::canonicalize(&current).with_context(|| {
+                    format!(
+                        "layer path {} goes through a dangling symlink",
+                        rel.display()
+                    )
+                })?;
+                if !resolved.starts_with(root_canon) {
+                    return Err(anyhow!(
+                        "layer path {} escapes the image rootfs through a symlink",
+                        rel.display()
+                    ));
+                }
+            }
+            Ok(_) => {}
+            // Missing from here down; `unpack_in` creates the rest with its own checks.
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_tar_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -1993,10 +2167,10 @@ fn sanitize_tar_path(path: &Path) -> PathBuf {
     out
 }
 
-fn resolve_user_ids(rootfs: &Path, user_spec: &str) -> (u32, u32) {
+fn resolve_user_ids(rootfs: &Path, user_spec: &str) -> anyhow::Result<(u32, u32)> {
     let trimmed = user_spec.trim();
     if trimmed.is_empty() {
-        return (0, 0);
+        return Ok((0, 0));
     }
     let (u_part, g_part) = match trimmed.split_once(':') {
         Some((u, g)) => (u.trim(), Some(g.trim())),
@@ -2005,7 +2179,9 @@ fn resolve_user_ids(rootfs: &Path, user_spec: &str) -> (u32, u32) {
     let (uid, default_gid) = if let Ok(n) = u_part.parse::<u32>() {
         (n, n)
     } else {
-        lookup_passwd(rootfs, u_part).unwrap_or((0, 0))
+        // Never fall back to root for a user the image does not define.
+        lookup_passwd(rootfs, u_part)
+            .ok_or_else(|| anyhow!("user '{u_part}' not found in the image's /etc/passwd"))?
     };
     let gid = match g_part {
         Some(g) if !g.is_empty() => g
@@ -2015,7 +2191,7 @@ fn resolve_user_ids(rootfs: &Path, user_spec: &str) -> (u32, u32) {
             .unwrap_or(default_gid),
         _ => default_gid,
     };
-    (uid, gid)
+    Ok((uid, gid))
 }
 
 fn lookup_passwd(rootfs: &Path, user: &str) -> Option<(u32, u32)> {
@@ -2069,6 +2245,44 @@ fn write_resolv_conf(dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Exec stdin that signals the exec's watcher task when dropped. Shutting it down
+/// closes the process's stdin (EOF) while the session stays open for its output.
+struct SessionInput {
+    inner: Option<tokio::process::ChildStdin>,
+    _guard: tokio::sync::oneshot::Sender<()>,
+}
+
+impl tokio::io::AsyncWrite for SessionInput {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.inner.as_mut() {
+            Some(stdin) => std::pin::Pin::new(stdin).poll_write(cx, buf),
+            None => std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.inner.as_mut() {
+            Some(stdin) => std::pin::Pin::new(stdin).poll_flush(cx),
+            None => std::task::Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner = None;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2100,11 +2314,98 @@ mod tests {
         .unwrap();
         fs::write(tmp.join("etc/group"), "app:x:10001:\n").unwrap();
 
-        assert_eq!(resolve_user_ids(&tmp, "10001:10001"), (10001, 10001));
-        assert_eq!(resolve_user_ids(&tmp, "node"), (1000, 1000));
-        assert_eq!(resolve_user_ids(&tmp, "node:app"), (1000, 10001));
-        assert_eq!(resolve_user_ids(&tmp, ""), (0, 0));
+        assert_eq!(
+            resolve_user_ids(&tmp, "10001:10001").unwrap(),
+            (10001, 10001)
+        );
+        assert_eq!(resolve_user_ids(&tmp, "node").unwrap(), (1000, 1000));
+        assert_eq!(resolve_user_ids(&tmp, "node:app").unwrap(), (1000, 10001));
+        assert_eq!(resolve_user_ids(&tmp, "").unwrap(), (0, 0));
+        assert!(resolve_user_ids(&tmp, "ghost").is_err());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_layers_that_write_through_symlinks_outside_rootfs() {
+        let tmp = std::env::temp_dir().join(format!("oci-escape-test-{}", uuid::Uuid::new_v4()));
+        let rootfs = tmp.join("rootfs");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("passwd"), b"host").unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        // Own the entries as the test user so preserved ownership works without root.
+        let (uid, gid) = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(&tmp).unwrap();
+            (u64::from(meta.uid()), u64::from(meta.gid()))
+        };
+
+        let file_entry = |builder: &mut tar::Builder<File>, path: &str, data: &[u8]| {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_uid(uid);
+            hdr.set_gid(gid);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, path, data).unwrap();
+        };
+        // Each layer first plants `x -> <outside>` and then operates through it.
+        let cases: [(&str, &[u8]); 4] = [
+            ("x/.wh..wh..opq", b""),
+            ("x/.wh.keep.txt", b""),
+            ("x/passwd", b"pwned"),
+            ("x/sub/new.txt", b"pwned"),
+        ];
+        for (i, (path, data)) in cases.into_iter().enumerate() {
+            let tar_path = tmp.join(format!("layer-{i}.tar"));
+            {
+                let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_entry_type(tar::EntryType::Symlink);
+                hdr.set_size(0);
+                hdr.set_mode(0o777);
+                hdr.set_uid(uid);
+                hdr.set_gid(gid);
+                builder.append_link(&mut hdr, "x", &outside).unwrap();
+                file_entry(&mut builder, path, data);
+                builder.finish().unwrap();
+            }
+            let err = apply_oci_layer(&tar_path, &rootfs)
+                .expect_err(&format!("layer writing {path} must be rejected"));
+            assert!(
+                format!("{err:#}").contains("escapes the image rootfs"),
+                "{path}: {err:#}"
+            );
+            assert!(fs::symlink_metadata(rootfs.join("x")).is_ok());
+            let _ = fs::remove_file(rootfs.join("x"));
+        }
+
+        assert_eq!(fs::read(outside.join("passwd")).unwrap(), b"host");
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        assert!(outside.join("sub").is_dir());
+        assert!(!outside.join("sub/new.txt").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validates_digests_and_manifest_hashes() {
+        let body = br#"{"schemaVersion":2}"#;
+        let digest = format!("sha256:{}", hex_encode(&Sha256::digest(body)));
+        assert_eq!(validate_digest(&digest).unwrap(), &digest[7..]);
+        verify_sha256(body, &digest).unwrap();
+        assert!(verify_sha256(b"tampered", &digest).is_err());
+
+        for bad in [
+            "sha256:8cfee",
+            "sha256:../../../../etc/passwd",
+            &digest.to_ascii_uppercase(),
+            &format!("sha512:{}", &digest[7..]),
+            &format!("{digest}0"),
+            &digest[7..],
+        ] {
+            assert!(validate_digest(bad).is_err(), "{bad} must be rejected");
+        }
     }
 
     #[test]

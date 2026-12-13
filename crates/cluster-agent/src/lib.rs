@@ -24,6 +24,8 @@ pub struct DaemonOptions {
     pub admin_bind: String,
     pub admin_token: Option<String>,
     pub ui_cf_access: Option<CfAccessConfig>,
+    /// Enables `X-Cluster-Slot` previews for requests carrying this `X-Cluster-Preview-Token`.
+    pub preview_token: Option<String>,
     pub axiom_token: Option<String>,
     pub axiom_dataset: Option<String>,
 }
@@ -71,9 +73,11 @@ pub async fn run_daemon(
     let cron = Arc::new(CronRunner::new(
         opts.agent_config.node_id.clone(),
         opts.agent_config.vpc_ip.clone(),
+        opts.agent_config.iam_broker_port,
         store.clone(),
         runtime,
         secrets,
+        iam.clone(),
     ));
     if let Err(err) = cron.recover_after_restart().await {
         warn!(error = %err, "failed to recover cron runs interrupted by a restart");
@@ -100,10 +104,13 @@ pub async fn run_daemon(
         let node_id = opts.agent_config.node_id.clone();
         let table = routing_table.clone();
         let proxy_metrics = metrics.clone();
+        let preview_token = opts.preview_token.clone();
         std::thread::Builder::new()
             .name("pingora-proxy".into())
             .spawn(move || {
-                if let Err(err) = run_pingora_forever(binds, node_id, table, proxy_metrics) {
+                if let Err(err) =
+                    run_pingora_forever(binds, node_id, table, proxy_metrics, preview_token)
+                {
                     error!(error = %err, "Pingora proxy exited with error");
                 }
             })?;
@@ -132,6 +139,11 @@ pub async fn run_daemon(
             "enabled Cloudflare Access auth for Admin UI (loopback peers only)"
         );
     });
+    if opts.admin_token.as_deref().is_none_or(str::is_empty) {
+        warn!(
+            "CLUSTER_ADMIN_TOKEN is not set: exec, raw logs and metrics answer loopback callers only, so the admin UI and CLI can't reach other nodes' logs, metrics or exec"
+        );
+    }
     let admin_router = build_admin_router(AdminState {
         agent: agent.clone(),
         cron: cron.clone(),
@@ -199,11 +211,14 @@ pub async fn run_daemon(
         });
     }
 
-    // 7. Spawn daily image garbage collector (keeps active + last 2 rollback images).
+    // 7. Spawn image garbage collector every 6h (keeps active, live, cron and last 2 rollback
+    //    images). The first run waits 10 minutes so agent restarts and upgrades don't prune
+    //    while containers that survived the restart are being reconciled.
     {
         let agent = agent.clone();
         tokio::spawn(async move {
             let mut interval = every(std::time::Duration::from_secs(6 * 3600));
+            interval.reset_after(std::time::Duration::from_secs(600));
             loop {
                 interval.tick().await;
                 match agent.prune_images_once().await {
@@ -215,7 +230,28 @@ pub async fn run_daemon(
         });
     }
 
-    // 8. Main reconciliation loop (1s cadence, resilient to transient Postgres outages),
+    // 8. Spawn hourly history retention on the leader (ended instances, cron runs, events
+    //    and old deployments), so these tables don't grow for as long as the cluster lives.
+    {
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            let mut interval = every(std::time::Duration::from_secs(3600));
+            loop {
+                interval.tick().await;
+                if !matches!(agent.store.lease_holder("leader").await, Ok(Some(holder)) if holder == agent.config.node_id)
+                {
+                    continue;
+                }
+                match agent.store.prune_history().await {
+                    Ok(n) if n > 0 => info!(removed = n, "pruned old cluster history"),
+                    Ok(_) => {}
+                    Err(err) => warn!(error = %err, "history pruning failed"),
+                }
+            }
+        });
+    }
+
+    // 9. Main reconciliation loop (1s cadence, resilient to transient Postgres outages),
     // with clean SIGINT/SIGTERM handling so `systemctl stop` releases Postgres connections and exits 0.
     let mut interval = every(std::time::Duration::from_secs(1));
     #[cfg(unix)]

@@ -21,6 +21,7 @@ use chrono::Utc;
 use cluster_core::{ClusterSnapshot, NodeStatus};
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -92,7 +93,7 @@ fn asset(body: &'static str, content_type: &'static str) -> Response {
 
 /// The UI requires either `CLUSTER_ADMIN_TOKEN` or loopback Cloudflare Access config
 /// (`CLUSTER_UI_CF_ACCESS_EMAIL` + `CLUSTER_UI_CF_ACCESS_AUD`).
-fn require_token(
+async fn require_token(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     st: &AdminState,
@@ -103,7 +104,9 @@ fn require_token(
             "admin UI disabled: configure CLUSTER_ADMIN_TOKEN or Cloudflare Access",
         ));
     }
-    check_ui_auth(peer_ip, headers, st).map_err(|s| (s, "unauthorized"))
+    check_ui_auth(peer_ip, headers, st)
+        .await
+        .map_err(|s| (s, "unauthorized"))
 }
 
 fn json_response(body: Bytes) -> Response {
@@ -119,13 +122,13 @@ fn json_response(body: Bytes) -> Response {
 
 /// Latest snapshot from this node's reconciler (in RAM, zero disk I/O), falling back
 /// to disk cache or Postgres only before the first reconcile tick completes.
-async fn current_snapshot(st: &AdminState) -> anyhow::Result<ClusterSnapshot> {
+async fn current_snapshot(st: &AdminState) -> anyhow::Result<Arc<ClusterSnapshot>> {
     if let Some(snap) = st.agent.latest_snapshot() {
-        return Ok((*snap).clone());
+        return Ok(snap);
     }
     match st.agent.snapshot_cache.load() {
-        Ok(Some(snap)) => Ok(snap),
-        _ => st.agent.store.load_snapshot().await,
+        Ok(Some(snap)) => Ok(Arc::new(snap)),
+        _ => Ok(Arc::new(st.agent.store.load_snapshot().await?)),
     }
 }
 
@@ -134,7 +137,7 @@ async fn overview(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = require_token(Some(peer.ip()), &headers, &st) {
+    if let Err(e) = require_token(Some(peer.ip()), &headers, &st).await {
         return e.into_response();
     }
     // Holding the lock while building makes concurrent tabs share one query.
@@ -154,9 +157,17 @@ async fn overview(
                 .into_response();
         }
     };
-    let (extras, db_error) = match st.agent.store.admin_ui_extras().await {
-        Ok(v) => (v, None),
-        Err(err) => (json!({}), Some(err.to_string())),
+    // Bounded: the cache lock is held meanwhile, so a stalled database must not pile up
+    // every open tab's polls behind it.
+    let (extras, db_error) = match tokio::time::timeout(
+        Duration::from_secs(3),
+        st.agent.store.admin_ui_extras(),
+    )
+    .await
+    {
+        Ok(Ok(v)) => (v, None),
+        Ok(Err(err)) => (json!({}), Some(err.to_string())),
+        Err(_) => (json!({}), Some("database query timed out".to_string())),
     };
     let body = Bytes::from(
         serde_json::to_vec(&build_overview(&st, snap, extras, db_error)).unwrap_or_default(),
@@ -167,7 +178,7 @@ async fn overview(
 
 fn build_overview(
     st: &AdminState,
-    snap: ClusterSnapshot,
+    snap: Arc<ClusterSnapshot>,
     mut extras: Value,
     db_error: Option<String>,
 ) -> Value {
@@ -250,11 +261,11 @@ async fn metrics(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(e) = require_token(Some(peer.ip()), &headers, &st) {
+    if let Err(e) = require_token(Some(peer.ip()), &headers, &st).await {
         return e.into_response();
     }
     let nodes = match current_snapshot(&st).await {
-        Ok(s) => s.nodes,
+        Ok(s) => s.nodes.clone(),
         Err(err) => return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response(),
     };
     let token = st.auth_token.clone().unwrap_or_default();
@@ -305,7 +316,7 @@ async fn instance_logs(
     Path(id): Path<String>,
     Query(q): Query<LogsQuery>,
 ) -> Response {
-    if let Err(e) = require_token(Some(peer.ip()), &headers, &st) {
+    if let Err(e) = require_token(Some(peer.ip()), &headers, &st).await {
         return e.into_response();
     }
     let tail = q.tail.min(MAX_LOG_TAIL);
@@ -320,7 +331,7 @@ async fn instance_logs(
     let node = current_snapshot(&st)
         .await
         .ok()
-        .and_then(|s| s.nodes.into_iter().find(|n| n.id == inst.node_id));
+        .and_then(|s| s.nodes.iter().find(|n| n.id == inst.node_id).cloned());
     if let Some(node) = node.filter(|n| n.status != NodeStatus::Offline) {
         let mut req = st
             .ui
@@ -371,7 +382,7 @@ async fn persisted_tail(
     headers: HeaderMap,
     Path((kind, id)): Path<(String, i64)>,
 ) -> Response {
-    if let Err(e) = require_token(Some(peer.ip()), &headers, &st) {
+    if let Err(e) = require_token(Some(peer.ip()), &headers, &st).await {
         return e.into_response();
     }
     match st.agent.store.persisted_log_tail(&kind, id).await {

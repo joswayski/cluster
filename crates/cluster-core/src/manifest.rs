@@ -20,6 +20,7 @@ pub enum ManifestError {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterManifest {
     #[serde(default)]
     pub services: BTreeMap<String, ServiceManifest>,
@@ -28,6 +29,7 @@ pub struct ClusterManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceManifest {
     pub image: String,
     #[serde(default = "default_replicas")]
@@ -65,6 +67,7 @@ pub struct ServiceManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteManifest {
     pub host: String,
     #[serde(default = "default_root_path")]
@@ -76,6 +79,7 @@ pub struct RouteManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CronManifest {
     /// Standard 5-field cron expression: "min hour dom month dow"
     pub schedule: String,
@@ -299,6 +303,12 @@ impl ClusterManifest {
                     "health_path must start with '/'".into(),
                 ));
             }
+            if svc.health_path.is_some() && svc.port.is_none() {
+                return Err(ManifestError::InvalidService(
+                    name.clone(),
+                    "health_path requires `port` to be set".into(),
+                ));
+            }
             if svc.drain_seconds < 0 || svc.deploy_timeout_seconds <= 0 {
                 return Err(ManifestError::InvalidService(
                     name.clone(),
@@ -323,6 +333,12 @@ impl ClusterManifest {
                     return Err(ManifestError::InvalidService(
                         name.clone(),
                         format!("route path '{}' must start with '/'", route.path),
+                    ));
+                }
+                if route.host.trim().is_empty() {
+                    return Err(ManifestError::InvalidService(
+                        name.clone(),
+                        "route host cannot be empty".into(),
                     ));
                 }
                 // Routes are unique per (host, path, match_type) cluster-wide; applying a
@@ -378,6 +394,12 @@ impl ClusterManifest {
                     name.clone(),
                     "restrict either day-of-month or day-of-week, not both (use two cron jobs)"
                         .into(),
+                ));
+            }
+            if job.memory_mb < 32 {
+                return Err(ManifestError::InvalidCron(
+                    name.clone(),
+                    "memory_mb must be at least 32".into(),
                 ));
             }
             if job.starting_deadline_seconds < 0 {
@@ -588,6 +610,26 @@ schedule = "0 9 1 * 1"
 image = "img:report"
 "#;
         assert!(ClusterManifest::parse_toml(both_days).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        let typo = r#"
+[cron.backup]
+schedule = "0 2 * * *"
+time_zone = "America/New_York"
+image = "img:backup"
+"#;
+        assert!(matches!(
+            ClusterManifest::parse_toml(typo),
+            Err(ManifestError::Toml(_))
+        ));
+    }
+
+    #[test]
+    fn example_manifest_parses() {
+        ClusterManifest::parse_toml(include_str!("../../../cluster.example.toml"))
+            .expect("cluster.example.toml should parse");
     }
 
     #[test]

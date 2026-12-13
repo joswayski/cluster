@@ -25,11 +25,30 @@ impl LocalSnapshotCache {
                 .with_context(|| format!("creating cache dir {}", parent.display()))?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(snapshot)?;
-        std::fs::write(&tmp, bytes)
+        // Compact JSON: the cache is rewritten on every revision change and never read by people.
+        let bytes = serde_json::to_vec(snapshot)?;
+        // The snapshot carries service env values, so only root may read it. Flush the file
+        // and the directory entry so a power loss never leaves an empty cache behind, which
+        // would lose the "keep serving while Postgres is down" fallback on the next boot.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut file = opts
+            .open(&tmp)
             .with_context(|| format!("writing temp snapshot {}", tmp.display()))?;
+        std::io::Write::write_all(&mut file, &bytes)
+            .and_then(|()| file.sync_all())
+            .with_context(|| format!("writing temp snapshot {}", tmp.display()))?;
+        drop(file);
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("renaming snapshot to {}", self.path.display()))?;
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 

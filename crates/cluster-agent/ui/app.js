@@ -97,7 +97,9 @@ function link(label, onclick) { return h('a', { href: '#', class: 'lnk', onclick
 
 // ---------- API ----------
 async function api(path, opts = {}) {
-  const headers = { ...(opts.headers || {}) };
+  // `x-cluster-ui` marks requests from this page; the server requires it on actions so
+  // another site can't trigger them with a form post that carries the Access cookie.
+  const headers = { 'x-cluster-ui': '1', ...(opts.headers || {}) };
   if (S.token) headers.authorization = 'Bearer ' + S.token;
   const res = await fetch(path, { ...opts, headers });
   if (res.status === 401) {
@@ -109,8 +111,20 @@ async function api(path, opts = {}) {
   return res;
 }
 
+let refreshing = false;
 async function refresh() {
-  if (S.needsLogin && !S.token) return;
+  // One poll at a time: when the server is slow, overlapping polls would pile up, use up
+  // the browser's connections, and could land out of order over newer data.
+  if (refreshing || (S.needsLogin && !S.token)) return;
+  refreshing = true;
+  try {
+    await refreshOnce();
+  } finally {
+    refreshing = false;
+  }
+}
+
+async function refreshOnce() {
   try {
     const res = await api('/v1/ui/overview');
     S.needsLogin = false;
@@ -141,9 +155,10 @@ function routeStats() {
     for (const n of Object.values(m.nodes || {})) {
       if (!n.ok) continue;
       for (const [k, v] of Object.entries(n.routes || {})) {
-        const a = acc[k] || (acc[k] = { requests: 0, s2: 0, s4: 0, s5: 0, lat: 0, max: 0 });
+        const a = acc[k] || (acc[k] = { requests: 0, s2: 0, s4: 0, s5: 0, lat: 0, latN: 0, max: 0 });
         a.requests += v.requests; a.s2 += v.status_2xx; a.s4 += v.status_4xx; a.s5 += v.status_5xx;
-        a.lat += v.total_latency_ms; a.max = Math.max(a.max, v.max_latency_ms);
+        // WebSocket upgrades count as requests but not as latency samples.
+        a.lat += v.total_latency_ms; a.latN += v.latency_samples ?? v.requests; a.max = Math.max(a.max, v.max_latency_ms);
       }
     }
     return acc;
@@ -156,12 +171,21 @@ function routeStats() {
     const dReq = p ? a.requests - p.requests : 0;
     out[k] = {
       ...a,
-      avg: a.requests ? a.lat / a.requests : 0,
+      avg: a.latN ? a.lat / a.latN : 0,
       rps: p && secs > 0 && dReq >= 0 ? dReq / secs : null,
       errRate: a.requests ? a.s5 / a.requests : 0,
     };
   }
   return out;
+}
+
+// Matches the proxy's stats key: host lowercased, without port or trailing dot, then path.
+function routeKey(r) {
+  let host = r.host.trim().toLowerCase();
+  if (host.startsWith('[')) host = host.slice(0, host.indexOf(']') + 1) || host;
+  else if (host.split(':').length === 2 && /^\d+$/.test(host.split(':')[1])) host = host.split(':')[0];
+  if (!host.startsWith('[') && host.endsWith('.')) host = host.slice(0, -1);
+  return host + r.path;
 }
 
 // ---------- derived model ----------
@@ -436,7 +460,7 @@ function routes(m) {
     failed.length ? h('p', { class: 'warn' }, 'Metrics missing from: ' + failed.map(([k, v]) => k + ' (' + v.error + ')').join(', ')) : null,
     table(['Host', 'Path', 'Match', 'Service', 'Blue/Green', 'Requests', 'req/s', '2xx · 4xx · 5xx', 'Avg / max'],
       d.routes.map((r) => {
-        const st = stats[r.host + r.path];
+        const st = stats[routeKey(r)];
         return tr([
           h('code', {}, r.host), h('code', {}, r.path), r.match_type,
           link(r.service_name, () => openService(r.service_name)),
@@ -803,7 +827,7 @@ function topology(m) {
     svcBoxes.set(x.name, add({ id: 's:' + x.name, col: 3, y: spread(svcOrder.length, idx), label: x.name, sub: `${hl.healthy.length}/${x.replicas} healthy${x.strategy === 'blue-green' ? ' · ' + x.active_slot : ''}`, state: hl.state, open: () => openService(x.name) }));
   });
   d.routes.forEach((r, idx) => {
-    const st = stats[r.host + r.path];
+    const st = stats[routeKey(r)];
     const sub = st ? `${st.requests.toLocaleString()} req${st.s5 ? ' · ' + st.s5 + ' 5xx' : ''}` : r.match_type;
     const rb = add({ id: 'r:' + r.id, col: 2, y: spread(d.routes.length, idx), label: r.host + r.path, sub, state: st && st.errRate > 0.05 ? 'degraded' : 'route', open: () => go('routes') });
     for (const e of edgeBoxes) edges.push({ a: e, b: rb, cls: 'e-edge faint' });
@@ -911,6 +935,10 @@ document.addEventListener('DOMContentLoaded', () => {
   render();
   refresh();
   // Tick relative times every second; poll the node every REFRESH_MS while the tab is visible.
-  setInterval(() => { if (S.data && !document.hidden && !S.paused && !document.activeElement.matches('input,select')) render(); }, 1000);
+  // Re-renders relative times every second, except while the person is selecting text
+  // (to copy an ID or image) or typing, which a re-render would wipe out.
+  setInterval(() => {
+    if (S.data && !document.hidden && !S.paused && !document.activeElement.matches('input,select') && !String(getSelection())) render();
+  }, 1000);
   setInterval(() => { if (!document.hidden && !S.paused) refresh(); }, REFRESH_MS);
 });

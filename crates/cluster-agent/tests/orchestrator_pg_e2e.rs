@@ -12,8 +12,12 @@ use cluster_proxy::RoutingTable;
 use cluster_runtime::MemoryRuntime;
 use std::sync::Arc;
 
-async fn setup_test_store() -> Option<Store> {
+/// Both tests reset the same database, so they must not run at the same time.
+static DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn setup_test_store() -> Option<(tokio::sync::MutexGuard<'static, ()>, Store)> {
     let url = std::env::var("TEST_DATABASE_URL").ok()?;
+    let guard = DB_LOCK.lock().await;
     let store = Store::connect(&url).await.expect("connect test postgres");
     store.migrate().await.expect("run migrations");
     // Truncate tables for clean isolated test state.
@@ -27,7 +31,7 @@ async fn setup_test_store() -> Option<Store> {
         .execute(store.pool())
         .await
         .unwrap();
-    Some(store)
+    Some((guard, store))
 }
 
 fn make_agent(
@@ -67,7 +71,7 @@ fn make_agent(
 
 #[tokio::test]
 async fn end_to_end_2node_rolling_bluegreen_rollback_secrets_cron_and_drain() {
-    let Some(store) = setup_test_store().await else {
+    let Some((_db, store)) = setup_test_store().await else {
         eprintln!("skipping Postgres e2e test (set TEST_DATABASE_URL to run)");
         return;
     };
@@ -455,16 +459,20 @@ CLEANUP_TOKEN = "cron-env-value-must-not-leak"
     let cron1 = CronRunner::new(
         "node-1".into(),
         "10.0.1.10".into(),
+        9444,
         store.clone(),
         rt1.clone(),
         secrets.clone(),
+        LocalIamBroker::new(None),
     );
     let cron2 = CronRunner::new(
         "node-2".into(),
         "10.0.2.10".into(),
+        9444,
         store.clone(),
         rt2.clone(),
         secrets.clone(),
+        LocalIamBroker::new(None),
     );
     let tick = Utc.with_ymd_and_hms(2026, 6, 1, 4, 0, 10).unwrap();
     let (r1, r2) = tokio::join!(cron1.tick_at(tick), cron2.tick_at(tick));
@@ -579,9 +587,10 @@ CLEANUP_TOKEN = "cron-env-value-must-not-leak"
         InstanceStatus::Draining
     );
 
-    // 11. Promoting a slot with no healthy instances is refused instead of blackholing traffic.
+    // 11. Promoting with no deployment awaiting cutover (so no healthy new slot) is refused
+    // instead of blackholing traffic.
     let err = store.promote_blue_green("caper-web").await.unwrap_err();
-    assert!(err.to_string().contains("no healthy instances"), "{err}");
+    assert!(err.to_string().contains("awaiting cutover"), "{err}");
     assert_eq!(
         store
             .get_service("caper-web")
@@ -745,4 +754,107 @@ drain_seconds = 0
         InstanceStatus::Healthy,
         "the only replica left serving must not be drained"
     );
+}
+
+async fn tick(agents: &[&Agent], rounds: usize) {
+    for _ in 0..rounds {
+        for agent in agents {
+            agent.reconcile_once().await.unwrap();
+        }
+    }
+}
+
+async fn live(store: &Store, service: &str) -> Vec<cluster_core::Instance> {
+    store.list_instances(Some(service), true).await.unwrap()
+}
+
+#[tokio::test]
+async fn promote_guard_crash_backoff_and_live_slot_refill() {
+    let Some((_db, store)) = setup_test_store().await else {
+        eprintln!("skipping Postgres e2e test (set TEST_DATABASE_URL to run)");
+        return;
+    };
+    let rt = Arc::new(MemoryRuntime::new());
+    let secrets = Arc::new(MemorySecretsProvider::new());
+    let agent = make_agent(
+        "node-1",
+        "10.0.1.10",
+        store.clone(),
+        rt.clone(),
+        secrets.clone(),
+        0,
+    );
+    agent.register_node().await.unwrap();
+    let manifest = ClusterManifest::parse_toml(
+        r#"
+[services.web]
+image = "ecr/web:v1"
+replicas = 1
+strategy = "blue-green"
+port = 3000
+drain_seconds = 0
+
+[services.worker]
+image = "ecr/worker:v1"
+replicas = 1
+drain_seconds = 0
+"#,
+    )
+    .unwrap();
+    for (name, spec) in &manifest.services {
+        store.apply_service(name, spec).await.unwrap();
+    }
+    tick(&[&agent], 3).await;
+    assert_eq!(live(&store, "web").await.len(), 1);
+
+    // Promoting with nothing awaiting cutover must refuse instead of flipping all traffic
+    // to an empty slot.
+    let err = store.promote_blue_green("web").await.unwrap_err();
+    assert!(err.to_string().contains("awaiting cutover"), "{err}");
+    assert_eq!(
+        store.get_service("web").await.unwrap().unwrap().active_slot,
+        Slot::Blue
+    );
+
+    // Blue-green deploy, and the live blue instance crashes before green is healthy: blue
+    // must be replaced while the deployment waits for cutover, or nothing serves traffic.
+    let blue = live(&store, "web").await.remove(0);
+    store
+        .deploy_service_image("web", "ecr/web:v2", None)
+        .await
+        .unwrap();
+    rt.set_container_exited(blue.container_id.as_deref().unwrap(), 137, false, "killed");
+    tick(&[&agent], 4).await;
+    let dep = store.active_deployment("web").await.unwrap().unwrap();
+    assert_eq!(dep.status, DeploymentStatus::AwaitingCutover);
+    let web = live(&store, "web").await;
+    assert!(
+        web.iter().any(|i| i.slot == Slot::Blue
+            && i.status == InstanceStatus::Healthy
+            && i.image == "ecr/web:v1"),
+        "live blue slot must be refilled with its v1 image, got {web:?}"
+    );
+    assert_eq!(store.promote_blue_green("web").await.unwrap(), Slot::Green);
+    // A second promote has nothing left to promote.
+    assert!(store.promote_blue_green("web").await.is_err());
+
+    // A service crashing over and over is not restarted on every tick: the first crash is
+    // replaced at once, the second one waits out a backoff.
+    for round in 0..2 {
+        let worker = live(&store, "worker").await;
+        assert_eq!(worker.len(), 1, "round {round}: {worker:?}");
+        rt.set_container_exited(worker[0].container_id.as_deref().unwrap(), 1, false, "boom");
+        tick(&[&agent], 3).await;
+    }
+    assert!(
+        live(&store, "worker").await.is_empty(),
+        "second crash within the window must back off before rescheduling"
+    );
+    // Two failures wait 5s; age them past it instead of sleeping.
+    sqlx::query("UPDATE instances SET updated_at = updated_at - interval '6 seconds' WHERE service_name = 'worker'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    tick(&[&agent], 2).await;
+    assert_eq!(live(&store, "worker").await.len(), 1);
 }

@@ -16,10 +16,139 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Cloudflare Access settings for the admin UI. JWTs are verified against the team's
+/// published RS256 signing keys, fetched from `https://<team>/cdn-cgi/access/certs`.
 #[derive(Debug, Clone)]
 pub struct CfAccessConfig {
     pub allowed_email: String,
     pub aud: String,
+    /// Team domain such as `myteam.cloudflareaccess.com`. When set, only tokens issued by
+    /// this team are accepted; otherwise any `*.cloudflareaccess.com` issuer may sign, and
+    /// the `aud` check (an application tag Cloudflare generates) ties the token to this app.
+    pub team_domain: Option<String>,
+    keys: Arc<AccessKeyCache>,
+}
+
+impl CfAccessConfig {
+    pub fn new(allowed_email: String, aud: String, team_domain: Option<String>) -> Self {
+        let team_domain = team_domain
+            .map(|t| {
+                t.trim()
+                    .trim_start_matches("https://")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase()
+            })
+            .filter(|t| !t.is_empty());
+        Self {
+            allowed_email,
+            aud,
+            team_domain,
+            keys: Arc::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RsaPublicKey {
+    n: Vec<u8>,
+    e: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct IssuerKeys {
+    fetched_at: std::time::Instant,
+    by_kid: std::collections::HashMap<String, RsaPublicKey>,
+}
+
+/// Per-issuer cache of Cloudflare Access signing keys. Keys are refetched hourly, or when
+/// a token names an unknown key id (rotation), at most once every 30 seconds.
+#[derive(Debug)]
+struct AccessKeyCache {
+    http: reqwest::Client,
+    issuers: tokio::sync::Mutex<std::collections::HashMap<String, IssuerKeys>>,
+}
+
+impl Default for AccessKeyCache {
+    fn default() -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("valid reqwest client"),
+            issuers: Default::default(),
+        }
+    }
+}
+
+impl AccessKeyCache {
+    async fn key(&self, issuer: &str, kid: &str) -> Option<RsaPublicKey> {
+        const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+        const MIN_REFETCH: std::time::Duration = std::time::Duration::from_secs(30);
+        // Held across the fetch so concurrent requests share one download.
+        let mut issuers = self.issuers.lock().await;
+        if let Some(cached) = issuers.get(issuer) {
+            let age = cached.fetched_at.elapsed();
+            match cached.by_kid.get(kid) {
+                Some(key) if age < MAX_AGE => return Some(key.clone()),
+                None if age < MIN_REFETCH => return None,
+                _ => {}
+            }
+        }
+        let url = format!("{issuer}/cdn-cgi/access/certs");
+        let fetched = match self.http.get(&url).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(resp) => resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            },
+            Err(err) => Err(err.to_string()),
+        };
+        let body = match fetched {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::warn!(%url, error = %err, "failed to fetch Cloudflare Access signing keys");
+                // Remember the failure (keeping any keys we had) so a flood of tokens naming
+                // this issuer waits out the refetch interval instead of fetching every time.
+                let entry = issuers
+                    .entry(issuer.to_string())
+                    .or_insert_with(|| IssuerKeys {
+                        fetched_at: std::time::Instant::now(),
+                        by_kid: Default::default(),
+                    });
+                entry.fetched_at = std::time::Instant::now();
+                return entry.by_kid.get(kid).cloned();
+            }
+        };
+        // Tokens choose their issuer before their signature is checked, so bound the cache.
+        if issuers.len() >= 16 && !issuers.contains_key(issuer) {
+            issuers.clear();
+        }
+        let by_kid = body
+            .get("keys")
+            .and_then(|k| k.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|k| k.get("kty").and_then(|v| v.as_str()) == Some("RSA"))
+            .filter_map(|k| {
+                Some((
+                    k.get("kid")?.as_str()?.to_string(),
+                    RsaPublicKey {
+                        n: decode_base64url(k.get("n")?.as_str()?)?,
+                        e: decode_base64url(k.get("e")?.as_str()?)?,
+                    },
+                ))
+            })
+            .collect();
+        let entry = IssuerKeys {
+            fetched_at: std::time::Instant::now(),
+            by_kid,
+        };
+        let key = entry.by_kid.get(kid).cloned();
+        issuers.insert(issuer.to_string(), entry);
+        key
+    }
 }
 
 #[derive(Clone)]
@@ -88,6 +217,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// The admin token, unless unset or empty.
+fn configured_token(token: &Option<String>) -> Option<&str> {
+    token.as_deref().filter(|t| !t.is_empty())
+}
+
 /// Requires the bearer `CLUSTER_ADMIN_TOKEN`. Without a configured token, only loopback
 /// callers are allowed: the admin port binds every interface, so an unset token must not
 /// open `exec` and secret syncs to the whole VPC.
@@ -96,8 +230,9 @@ pub(crate) fn check_auth(
     headers: &HeaderMap,
     expected: &Option<String>,
 ) -> Result<(), StatusCode> {
-    let Some(token) = expected else {
-        return if peer_ip.is_some_and(|ip| ip.is_loopback()) {
+    let Some(token) = configured_token(expected) else {
+        // `::ffff:127.0.0.1` is loopback too when the admin API listens on `[::]`.
+        return if peer_ip.is_some_and(|ip| ip.to_canonical().is_loopback()) {
             Ok(())
         } else {
             Err(StatusCode::UNAUTHORIZED)
@@ -116,9 +251,10 @@ pub(crate) fn check_auth(
 }
 
 /// Authorizes Admin UI endpoints (read-only views plus `secrets/sync` and `cron/run`) via
-/// either the bearer `CLUSTER_ADMIN_TOKEN` OR verified Cloudflare Access headers forwarded
-/// by local `cloudflared` strictly over loopback (never used for `exec`, raw `logs`, or `metrics`).
-pub(crate) fn check_ui_auth(
+/// either the bearer `CLUSTER_ADMIN_TOKEN` OR a signature-verified Cloudflare Access JWT
+/// forwarded by local `cloudflared` strictly over loopback (never used for `exec`, raw
+/// `logs`, or `metrics`).
+pub(crate) async fn check_ui_auth(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     st: &AdminState,
@@ -130,21 +266,23 @@ pub(crate) fn check_ui_auth(
         &st.cf_access,
         Utc::now().timestamp(),
     )
+    .await
 }
 
-fn authorize_ui_request(
+async fn authorize_ui_request(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     auth_token: &Option<String>,
     cf_access: &Option<CfAccessConfig>,
     now_unix: i64,
 ) -> Result<(), StatusCode> {
-    if auth_token.is_some() && check_auth(peer_ip, headers, auth_token).is_ok() {
+    if configured_token(auth_token).is_some() && check_auth(peer_ip, headers, auth_token).is_ok() {
         return Ok(());
     }
     if let Some(cfg) = cf_access {
-        if peer_ip.is_some_and(|ip| ip.is_loopback()) {
-            if check_cf_access_headers(headers, cfg, now_unix) {
+        // `::ffff:127.0.0.1` is loopback too when the admin API listens on `[::]`.
+        if peer_ip.is_some_and(|ip| ip.to_canonical().is_loopback()) {
+            if check_cf_access_headers(headers, cfg, now_unix).await {
                 return Ok(());
             }
         } else if headers.contains_key("cf-access-jwt-assertion")
@@ -159,7 +297,7 @@ fn authorize_ui_request(
     Err(StatusCode::UNAUTHORIZED)
 }
 
-fn check_cf_access_headers(headers: &HeaderMap, cfg: &CfAccessConfig, now_unix: i64) -> bool {
+async fn check_cf_access_headers(headers: &HeaderMap, cfg: &CfAccessConfig, now_unix: i64) -> bool {
     // If Cloudflare forwarded the convenience email header, ensure it matches.
     if let Some(email_hdr) = headers
         .get("cf-access-authenticated-user-email")
@@ -171,8 +309,8 @@ fn check_cf_access_headers(headers: &HeaderMap, cfg: &CfAccessConfig, now_unix: 
     }
 
     // Authoritative JWT comes from `Cf-Access-Jwt-Assertion` (or `CF_Authorization` cookie).
-    // Local `cloudflared` on loopback with `originRequest.access.required = true` has already
-    // cryptographically verified the RS256 signature and teamName against Cloudflare JWKS.
+    // Its signature is verified here too: any local process (an SSH tunnel, `tailscale
+    // serve`, another program on the host) can also reach the loopback listener.
     let jwt_owned: Option<String> = headers
         .get("cf-access-jwt-assertion")
         .and_then(|v| v.to_str().ok())
@@ -182,16 +320,27 @@ fn check_cf_access_headers(headers: &HeaderMap, cfg: &CfAccessConfig, now_unix: 
         return false;
     };
     let mut parts = jwt.split('.');
-    let (Some(_hdr), Some(payload_b64), Some(sig), None) =
+    let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         tracing::warn!("rejected CF Access UI request: malformed JWT structure");
         return false;
     };
-    if sig.is_empty() {
-        tracing::warn!("rejected CF Access UI request: empty JWT signature");
+    let Some(sig) = decode_base64url(sig_b64).filter(|s| !s.is_empty()) else {
+        tracing::warn!("rejected CF Access UI request: missing JWT signature");
         return false;
-    }
+    };
+    let header: Option<serde_json::Value> =
+        decode_base64url(header_b64).and_then(|b| serde_json::from_slice(&b).ok());
+    let Some(kid) = header
+        .as_ref()
+        .filter(|h| h.get("alg").and_then(|v| v.as_str()) == Some("RS256"))
+        .and_then(|h| h.get("kid"))
+        .and_then(|v| v.as_str())
+    else {
+        tracing::warn!("rejected CF Access UI request: JWT header is not RS256 with a key id");
+        return false;
+    };
     let Some(payload_bytes) = decode_base64url(payload_b64) else {
         tracing::warn!("rejected CF Access UI request: invalid JWT base64url payload");
         return false;
@@ -216,6 +365,14 @@ fn check_cf_access_headers(headers: &HeaderMap, cfg: &CfAccessConfig, now_unix: 
         tracing::warn!("rejected CF Access UI request: JWT expired");
         return false;
     }
+    if claims
+        .get("nbf")
+        .and_then(|v| v.as_i64())
+        .is_some_and(|nbf| nbf > now_unix + 60)
+    {
+        tracing::warn!("rejected CF Access UI request: JWT not valid yet");
+        return false;
+    }
     let aud_ok = match claims.get("aud") {
         Some(serde_json::Value::String(s)) => s == &cfg.aud,
         Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(&cfg.aud)),
@@ -223,8 +380,50 @@ fn check_cf_access_headers(headers: &HeaderMap, cfg: &CfAccessConfig, now_unix: 
     };
     if !aud_ok {
         tracing::warn!("rejected CF Access UI request: JWT aud claim mismatch");
+        return false;
     }
-    aud_ok
+    let Some(issuer) = claims
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .and_then(|iss| access_issuer(iss, cfg.team_domain.as_deref()))
+    else {
+        tracing::warn!(
+            "rejected CF Access UI request: JWT issuer is not the Cloudflare Access team"
+        );
+        return false;
+    };
+    let Some(key) = cfg.keys.key(&issuer, kid).await else {
+        tracing::warn!("rejected CF Access UI request: unknown JWT signing key");
+        return false;
+    };
+    let signing_input = &jwt[..header_b64.len() + 1 + payload_b64.len()];
+    let verified = ring::signature::RsaPublicKeyComponents {
+        n: &key.n,
+        e: &key.e,
+    }
+    .verify(
+        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        signing_input.as_bytes(),
+        &sig,
+    )
+    .is_ok();
+    if !verified {
+        tracing::warn!("rejected CF Access UI request: invalid JWT signature");
+    }
+    verified
+}
+
+/// Returns the issuer URL to fetch signing keys from, if `iss` is a Cloudflare Access team
+/// domain (`https://<team>.cloudflareaccess.com`) and matches the pinned team, if any.
+fn access_issuer(iss: &str, pinned_team: Option<&str>) -> Option<String> {
+    let host = iss.strip_prefix("https://")?.trim_end_matches('/');
+    let team = host.strip_suffix(".cloudflareaccess.com")?;
+    let valid_label =
+        !team.is_empty() && team.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !valid_label || pinned_team.is_some_and(|p| !p.eq_ignore_ascii_case(host)) {
+        return None;
+    }
+    Some(format!("https://{}", host.to_ascii_lowercase()))
 }
 
 fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -267,16 +466,25 @@ fn decode_base64url(input: &str) -> Option<Vec<u8>> {
 }
 
 /// Authorizes the two write actions the UI offers (`secrets/sync`, `cron/run`): the
-/// bearer token or Cloudflare Access, or loopback only when neither is configured.
-fn check_action_auth(
+/// bearer token or Cloudflare Access, or loopback only when neither is configured. A
+/// request authorized by Cloudflare Access (a browser session) must also send the
+/// `X-Cluster-UI` header, which a cross-site form post cannot set, so another site can't
+/// trigger these actions.
+async fn check_action_auth(
     peer_ip: IpAddr,
     headers: &HeaderMap,
     st: &AdminState,
 ) -> Result<(), StatusCode> {
-    if st.auth_token.is_none() && st.cf_access.is_none() {
+    let has_token = configured_token(&st.auth_token).is_some();
+    if !has_token && st.cf_access.is_none() {
         return check_auth(Some(peer_ip), headers, &None);
     }
-    check_ui_auth(Some(peer_ip), headers, st)
+    check_ui_auth(Some(peer_ip), headers, st).await?;
+    let bearer = has_token && check_auth(None, headers, &st.auth_token).is_ok();
+    if !bearer && !headers.contains_key("x-cluster-ui") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
 }
 
 async fn handle_healthz(State(st): State<AdminState>) -> impl IntoResponse {
@@ -374,7 +582,7 @@ async fn run_exec_ws(
     };
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    let out_task = tokio::spawn(async move {
+    let mut out_task = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         loop {
             match streams.output.read(&mut buf).await {
@@ -393,20 +601,25 @@ async fn run_exec_ws(
         let _ = ws_tx.close().await;
     });
 
-    let in_task = tokio::spawn(async move {
+    let mut in_task = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
             match msg {
+                // An empty binary message means the client's stdin ended: pass EOF on
+                // and keep the session open until the process's output ends.
+                Message::Binary(b) if b.is_empty() => {
+                    let _ = streams.input.shutdown().await;
+                }
+                // After the process stops reading stdin, keep the session open (only Close
+                // or a disconnect ends it) so its last output still reaches the client.
                 Message::Binary(b) => {
-                    if streams.input.write_all(&b).await.is_err() {
-                        break;
+                    if streams.input.write_all(&b).await.is_ok() {
+                        let _ = streams.input.flush().await;
                     }
-                    let _ = streams.input.flush().await;
                 }
                 Message::Text(t) => {
-                    if streams.input.write_all(t.as_bytes()).await.is_err() {
-                        break;
+                    if streams.input.write_all(t.as_bytes()).await.is_ok() {
+                        let _ = streams.input.flush().await;
                     }
-                    let _ = streams.input.flush().await;
                 }
                 Message::Close(_) => break,
                 _ => {}
@@ -414,7 +627,13 @@ async fn run_exec_ws(
         }
     });
 
-    let _ = tokio::join!(out_task, in_task);
+    // Whichever side ends first ends the session. Waiting for both would keep a quiet
+    // process (such as `tail -f`) and its output reader alive forever after the client
+    // disconnects; aborting drops the exec streams, which ends the process.
+    tokio::select! {
+        _ = &mut out_task => in_task.abort(),
+        _ = &mut in_task => out_task.abort(),
+    }
 }
 
 async fn handle_secrets_sync(
@@ -423,7 +642,9 @@ async fn handle_secrets_sync(
     headers: HeaderMap,
     Query(q): Query<SyncSecretsQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    check_action_auth(peer.ip(), &headers, &st).map_err(|s| (s, String::new()))?;
+    check_action_auth(peer.ip(), &headers, &st)
+        .await
+        .map_err(|s| (s, String::new()))?;
     let updated = st
         .agent
         .sync_secrets_once(q.service.as_deref())
@@ -441,7 +662,7 @@ async fn handle_cron_run(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    check_action_auth(peer.ip(), &headers, &st)?;
+    check_action_auth(peer.ip(), &headers, &st).await?;
     let started = st
         .cron
         .run_now(&name)
@@ -459,42 +680,145 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
+    /// Test-only RSA key (PKCS#8 DER); it signs tokens no real issuer trusts.
+    const TEST_ONLY_RSA_PKCS8: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDf5Skf7xK/vTX0tWE97YekWLftgBRTVCrHlYhOm3Tvv9a+D9ImcJbQa1AJF+/tGvQNLyhPmDW7v9Pc5LppBqzJ1nWepPYNAGMiY9umr82ic0eb+dCLsDw1klrdu9oyTPa5v6GqsymneQAz9aKRCBnQHVwQaDfzq5b3S5S2cLLAJlAwnIi2EUQNLLu0QUxpvYVo9+5v4nIcu8iC5Q5W6e6QCShvb9LgVgLiXEUlNBQ5GftG7ZqR14Dz3nOUPaOOrp7cPUwwqsYRMf64W4Bbcct+2+zpRPempj1n4ie9tCzrElx8G89dnaJycpv0V6AiSyxNiBBghrNBLDvxZ/a+DtWVAgMBAAECggEAAT9CqbMxEn+FiTCiuRKhC0pxlOuswsNV2MHvD3rZMfGWM5To4yoy7ZVE5RXj6V72p3+Zs2GdtY0PH6O5m7mEqDwQcHmNwMJVBTYQXTHqT7hhqfUpClqDXBHwwy0l66xCtexuj/ZB+KOzlaIk2/zEnApKMGYdqsKRyJDCKhKIiiz+JuEgnm5dxx5D9gy8wl1Dp1ThMz9GH/eT7o26exE3kzRpywotzaWq1rz4usvXkos8dTWF1BlnYke+UG0HhfpxFUEmVA1+1QHa5TE0bG/RQpacBz5EncLH1F/eFFzwXeMwSTRLIA/PN0PHE8dg0WqBZDSGZC+gvVAs7MNENPiccQKBgQD45gmQR6FP72O+P6usCM7JJcNGO5Afz/m3FU933j09SOh0QDYjjWZ0ZrvieEIrw6FWVVeaib4dNWK/TQYM4oVmg6keYRy20+EbWnwUww6dXdRmuW8ktNuFeEJxH2AsF2ATvq6K/X5AVhUoAI7AHqJuIhe7eQ4Qytnvv6GiNVCy7QKBgQDmSH9eG7JE/3CzR+nyOtsF7PTZlnSdW/r5hi0avh9Ixx66n+V7S8i9qaE0dUUqdZsBhP8SDUqeZSvyYeFFUX82Mz9kp91ioGJkl7jdOzPtvaqN6JtNO/oegF1AUpOgfY8pgyoovpYmzObKvoS4DtgWQY5Sz84t9o5w5UvhzbEQSQKBgHe4FlOK0MGlMQHamFWIawZ/nnzSu5FBtShmHLJYeHZY8k6wcBoLsoM8wxS8qX9petoO9LNFm+dqvVOs1cMu1eGoZJlTNr+ODJHepR5LcGUrM7YxbY9nWsvJO5Qz9kte9vyoVEZQhgCmJ0j1c7RfR9vXlDi9kpFrMQbL0xA1utpFAoGBALAG2tVk9nAnkk54uiufMazl5IQurhVbKg1ysyeuDNvk2WhusUv+MgRIliEzQxuhqksPDqsN3ewWCfHNQBVspoEXy211o5SwZIXgND9n8dnZEXZIR+5R2m9WT/HLLW2QjM5+pMtgZAZkukZgO7M2JZddpR1IG6KmxVsm60o/oQmBAoGAfSiFB1A320sIz1QaibBdEZHf3bTSiey9Bocxmc29VQTZ7opm2D9qoOEMVfTqRPeF5AkuSJLiNTlonYLMJKm7UryRm84HmJJA1crWEKCiqjoZ4e8JVC0nSnhpFUun9z2st5Jhht/bEpQB9J9PazHxmY9JoOhj4bacASthGNcr9eo=";
+    const ISSUER: &str = "https://team.cloudflareaccess.com";
+
+    fn b64url(data: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+    }
+
+    fn test_key() -> ring::signature::RsaKeyPair {
+        use base64::Engine;
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(TEST_ONLY_RSA_PKCS8)
+            .unwrap();
+        ring::signature::RsaKeyPair::from_pkcs8(&der).unwrap()
+    }
+
+    /// Access config whose key cache already holds the test key as `kid-1` of `ISSUER`.
+    async fn test_cfg(team: Option<&str>) -> CfAccessConfig {
+        let cfg = CfAccessConfig::new(
+            "contact@josevalerio.com".into(),
+            "aud-123".into(),
+            team.map(str::to_string),
+        );
+        let pair = test_key();
+        let public: ring::signature::RsaPublicKeyComponents<Vec<u8>> = pair.public().into();
+        let key = RsaPublicKey {
+            n: public.n,
+            e: public.e,
+        };
+        cfg.keys.issuers.lock().await.insert(
+            ISSUER.to_string(),
+            IssuerKeys {
+                fetched_at: std::time::Instant::now(),
+                by_kid: [("kid-1".to_string(), key)].into_iter().collect(),
+            },
+        );
+        cfg
+    }
+
     fn make_jwt(payload: &serde_json::Value) -> String {
-        fn b64url(data: &[u8]) -> String {
-            const TABLE: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-            let mut out = String::new();
-            let mut i = 0;
-            while i < data.len() {
-                let b0 = data[i];
-                let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
-                let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
-                let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-                out.push(TABLE[((n >> 18) & 63) as usize] as char);
-                out.push(TABLE[((n >> 12) & 63) as usize] as char);
-                if i + 1 < data.len() {
-                    out.push(TABLE[((n >> 6) & 63) as usize] as char);
-                }
-                if i + 2 < data.len() {
-                    out.push(TABLE[(n & 63) as usize] as char);
-                }
-                i += 3;
-            }
-            out
+        let mut claims = payload.clone();
+        if claims.get("iss").is_none() {
+            claims["iss"] = json!(ISSUER);
         }
-        format!(
-            "{}.{}.fakesig",
-            b64url(br#"{"alg":"RS256"}"#),
-            b64url(&serde_json::to_vec(payload).unwrap())
+        let input = format!(
+            "{}.{}",
+            b64url(br#"{"alg":"RS256","kid":"kid-1"}"#),
+            b64url(&serde_json::to_vec(&claims).unwrap())
+        );
+        let key = test_key();
+        let mut sig = vec![0; key.public().modulus_len()];
+        key.sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &ring::rand::SystemRandom::new(),
+            input.as_bytes(),
+            &mut sig,
         )
+        .unwrap();
+        format!("{input}.{}", b64url(&sig))
+    }
+
+    #[tokio::test]
+    async fn cf_access_rejects_forged_signatures_and_foreign_issuers() {
+        let cfg = test_cfg(None).await;
+        let now = 1_800_000_000;
+        let claims = json!({
+            "email": "contact@josevalerio.com",
+            "aud": ["aud-123"],
+            "exp": now + 600
+        });
+        let with = |jwt: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                "cf-access-jwt-assertion",
+                HeaderValue::from_str(jwt).unwrap(),
+            );
+            h
+        };
+        let good = make_jwt(&claims);
+        assert!(check_cf_access_headers(&with(&good), &cfg, now).await);
+
+        // Same claims with a made-up signature, or with the claims swapped after signing.
+        let (signed, _) = good.rsplit_once('.').unwrap();
+        assert!(!check_cf_access_headers(&with(&format!("{signed}.ZmFrZXNpZw")), &cfg, now).await);
+        let other = make_jwt(&json!({
+            "email": "attacker@example.com",
+            "aud": ["aud-123"],
+            "exp": now + 600
+        }));
+        let forged = format!(
+            "{}.{}.{}",
+            good.split('.').next().unwrap(),
+            other.split('.').nth(1).unwrap(),
+            good.rsplit('.').next().unwrap()
+        );
+        assert!(!check_cf_access_headers(&with(&forged), &cfg, now).await);
+
+        // Issuers outside Cloudflare Access, or another team when one is pinned.
+        assert_eq!(access_issuer("https://evil.example.com", None), None);
+        assert_eq!(
+            access_issuer(
+                "https://other.cloudflareaccess.com",
+                Some("team.cloudflareaccess.com")
+            ),
+            None
+        );
+        assert_eq!(
+            access_issuer(
+                "https://Team.cloudflareaccess.com/",
+                Some("team.cloudflareaccess.com")
+            ),
+            Some(ISSUER.to_string())
+        );
+        let pinned = test_cfg(Some("other.cloudflareaccess.com")).await;
+        assert!(!check_cf_access_headers(&with(&good), &pinned, now).await);
     }
 
     #[test]
-    fn cf_access_checks_email_aud_and_expiry() {
-        let cfg = CfAccessConfig {
-            allowed_email: "contact@josevalerio.com".into(),
-            aud: "aud-123".into(),
-        };
+    fn raw_admin_api_without_a_token_answers_loopback_only() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("authorization", HeaderValue::from_static("Bearer "));
+        let vpc_peer = Some("10.20.0.245".parse().unwrap());
+        let mapped_loopback = Some("::ffff:127.0.0.1".parse().unwrap());
+        // An empty token counts as unset, so "Bearer " never matches it.
+        assert_eq!(
+            check_auth(vpc_peer, &hdrs, &Some(String::new())),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(check_auth(mapped_loopback, &hdrs, &None), Ok(()));
+        assert_eq!(
+            check_auth(mapped_loopback, &hdrs, &Some("t".into())),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    #[tokio::test]
+    async fn cf_access_checks_email_aud_and_expiry() {
+        let cfg = test_cfg(None).await;
         let now = 1_800_000_000;
 
         let mut hdrs = HeaderMap::new();
@@ -511,7 +835,7 @@ mod tests {
             })))
             .unwrap(),
         );
-        assert!(check_cf_access_headers(&hdrs, &cfg, now));
+        assert!(check_cf_access_headers(&hdrs, &cfg, now).await);
 
         // Expired token rejected
         hdrs.insert(
@@ -523,7 +847,7 @@ mod tests {
             })))
             .unwrap(),
         );
-        assert!(!check_cf_access_headers(&hdrs, &cfg, now));
+        assert!(!check_cf_access_headers(&hdrs, &cfg, now).await);
 
         // Wrong audience rejected
         hdrs.insert(
@@ -535,7 +859,7 @@ mod tests {
             })))
             .unwrap(),
         );
-        assert!(!check_cf_access_headers(&hdrs, &cfg, now));
+        assert!(!check_cf_access_headers(&hdrs, &cfg, now).await);
 
         // Wrong email rejected
         hdrs.insert(
@@ -551,15 +875,12 @@ mod tests {
             })))
             .unwrap(),
         );
-        assert!(!check_cf_access_headers(&hdrs, &cfg, now));
+        assert!(!check_cf_access_headers(&hdrs, &cfg, now).await);
     }
 
-    #[test]
-    fn ui_auth_restricts_cf_access_to_loopback_peers() {
-        let cfg = Some(CfAccessConfig {
-            allowed_email: "contact@josevalerio.com".into(),
-            aud: "aud-123".into(),
-        });
+    #[tokio::test]
+    async fn ui_auth_restricts_cf_access_to_loopback_peers() {
+        let cfg = Some(test_cfg(None).await);
         let token = Some("secret-admin-token".to_string());
         let now = 1_800_000_000;
         let jwt = make_jwt(&json!({
@@ -581,7 +902,8 @@ mod tests {
                 &token,
                 &cfg,
                 now
-            ),
+            )
+            .await,
             Ok(())
         );
         // Same CF Access JWT from VPC peer or container subnet is rejected.
@@ -592,7 +914,8 @@ mod tests {
                 &token,
                 &cfg,
                 now
-            ),
+            )
+            .await,
             Err(StatusCode::UNAUTHORIZED)
         );
         assert_eq!(
@@ -602,11 +925,12 @@ mod tests {
                 &token,
                 &cfg,
                 now
-            ),
+            )
+            .await,
             Err(StatusCode::UNAUTHORIZED)
         );
         assert_eq!(
-            authorize_ui_request(None, &cf_hdrs, &token, &cfg, now),
+            authorize_ui_request(None, &cf_hdrs, &token, &cfg, now).await,
             Err(StatusCode::UNAUTHORIZED)
         );
 
@@ -623,7 +947,8 @@ mod tests {
                 &token,
                 &cfg,
                 now
-            ),
+            )
+            .await,
             Ok(())
         );
         assert_eq!(
@@ -633,7 +958,8 @@ mod tests {
                 &token,
                 &cfg,
                 now
-            ),
+            )
+            .await,
             Err(StatusCode::UNAUTHORIZED)
         );
 
@@ -650,7 +976,8 @@ mod tests {
                 &token,
                 &cfg,
                 now
-            ),
+            )
+            .await,
             Ok(())
         );
 

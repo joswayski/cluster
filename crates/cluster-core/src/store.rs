@@ -163,6 +163,18 @@ impl Store {
             None => None,
         };
 
+        if let Some(s) = &schema_name
+            && connect_opts.get_port() == 6432
+        {
+            // `SET search_path` runs once per server connection, but PgBouncer hands each
+            // transaction to any server connection, so queries would hit the wrong schema.
+            return Err(anyhow!(
+                "schema '{s}' needs a direct Postgres connection: through PgBouncer (port 6432) \
+                 run `ALTER ROLE <user> IN DATABASE <db> SET search_path = \"{s}\"` and use the \
+                 default schema, or connect on port 5432"
+            ));
+        }
+
         if let Some(ref s) = schema_name {
             let bootstrap = PgPoolOptions::new()
                 .max_connections(1)
@@ -210,7 +222,11 @@ impl Store {
     }
 
     pub async fn migrate(&self) -> anyhow::Result<()> {
-        sqlx::migrate!("../../migrations")
+        let mut migrator = sqlx::migrate!("../../migrations");
+        // A newer node may already have applied migrations this binary doesn't know. They are
+        // additive, so this (older) binary keeps working; refusing would stop it from starting.
+        migrator.set_ignore_missing(true);
+        migrator
             .run(&self.pool)
             .await
             .context("running cluster database migrations")?;
@@ -228,6 +244,8 @@ impl Store {
         if self.applied_migration_version().await >= latest {
             return Ok(false);
         }
+        // See `migrate`: never refuse to start because a newer node migrated further.
+        migrator.set_ignore_missing(true);
         if self.pool.connect_options().get_port() == 6432 {
             migrator.set_locking(false);
         }
@@ -295,6 +313,18 @@ impl Store {
         node_id: &str,
         ttl: Duration,
     ) -> anyhow::Result<bool> {
+        // Followers only read: a lease another node validly holds needs no row lock or WAL
+        // write, so idle followers stop writing to Postgres every second.
+        let held_by_other: Option<bool> = sqlx::query_scalar(
+            "SELECT holder_node_id <> $2 AND expires_at >= now() FROM leases WHERE name = $1",
+        )
+        .bind(lease_name)
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if held_by_other == Some(true) {
+            return Ok(false);
+        }
         let ttl_ms = ttl.num_milliseconds().max(1);
         let row = sqlx::query(
             r#"
@@ -464,6 +494,13 @@ impl Store {
 
     pub async fn remove_node(&self, id: &str) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
+        // Lock the node row first: it blocks the foreign-key lock a concurrent leader
+        // `insert_instance` needs, so no instance can be scheduled between check and delete.
+        sqlx::query("SELECT 1 FROM nodes WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| anyhow!("node '{id}' not found"))?;
         let active: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM instances WHERE node_id = $1 AND status IN ('starting', 'healthy', 'draining')",
         )
@@ -524,7 +561,13 @@ impl Store {
         let (prev_image, secrets_digest, prev_hash, prev_gen, active_slot) = match &existing {
             Some(svc) => (
                 Some(svc.image.clone()),
-                svc.secrets_digest.clone(),
+                // A digest of different secret refs is meaningless for the new refs: clear it so
+                // the next secrets sync records a baseline instead of starting a second rollout.
+                if svc.secret_refs == spec.secrets {
+                    svc.secrets_digest.clone()
+                } else {
+                    String::new()
+                },
                 svc.config_hash.clone(),
                 svc.desired_generation,
                 svc.active_slot,
@@ -591,6 +634,7 @@ impl Store {
                 command = EXCLUDED.command,
                 env_json = EXCLUDED.env_json,
                 secret_refs = EXCLUDED.secret_refs,
+                secrets_digest = EXCLUDED.secrets_digest,
                 config_hash = EXCLUDED.config_hash,
                 desired_generation = EXCLUDED.desired_generation,
                 previous_image = COALESCE(EXCLUDED.previous_image, services.previous_image),
@@ -624,17 +668,25 @@ impl Store {
         .execute(&mut *tx)
         .await?;
 
-        // Sync routes while preserving current blue/green weights if routes exist.
-        let (blue_w, green_w): (i16, i16) = match active_slot {
+        // Sync routes while preserving current blue/green weights (such as a canary split
+        // set by `cluster rollout --weight-green`) if routes exist.
+        let current_weights: Option<(i16, i16)> = sqlx::query_as(
+            "SELECT blue_weight, green_weight FROM routes WHERE service_name = $1 ORDER BY id LIMIT 1",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (blue_w, green_w) = current_weights.unwrap_or(match active_slot {
             Slot::Blue => (100, 0),
             Slot::Green => (0, 100),
-        };
+        });
         sqlx::query("DELETE FROM routes WHERE service_name = $1")
             .bind(name)
             .execute(&mut *tx)
             .await?;
         for r in &spec.routes {
-            sqlx::query(
+            // The previous owner is read from the statement's snapshot, before the upsert.
+            let previous_owner: Option<String> = sqlx::query_scalar(
                 r#"
                 INSERT INTO routes (host, path, match_type, service_name, blue_weight, green_weight, preserve_host)
                 VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -643,6 +695,7 @@ impl Store {
                     blue_weight = EXCLUDED.blue_weight,
                     green_weight = EXCLUDED.green_weight,
                     preserve_host = EXCLUDED.preserve_host
+                RETURNING (SELECT service_name FROM routes WHERE host = $1 AND path = $2 AND match_type = $3)
                 "#,
             )
             .bind(&r.host)
@@ -652,8 +705,25 @@ impl Store {
             .bind(blue_w)
             .bind(green_w)
             .bind(r.preserve_host)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
+            // Moving a route between services is allowed (a manifest can rehome it, and a
+            // retired service's routes must be claimable), but it is never silent.
+            if let Some(owner) = previous_owner.filter(|o| o != name) {
+                sqlx::query(
+                    "INSERT INTO events (kind, service_name, message, metadata) VALUES ('route.moved', $1, $2, $3)",
+                )
+                .bind(name)
+                .bind(format!(
+                    "Route {}{} ({}) moved from '{owner}' to '{name}'",
+                    r.host,
+                    r.path,
+                    r.match_type.as_str()
+                ))
+                .bind(serde_json::json!({ "host": r.host, "path": r.path, "from": owner }))
+                .execute(&mut *tx)
+                .await?;
+            }
         }
 
         if changed {
@@ -890,16 +960,30 @@ impl Store {
         Ok(true)
     }
 
-    /// Atomically flips active traffic slot for a blue-green service.
+    /// Atomically switches traffic to the slot of the blue-green deployment that is
+    /// awaiting cutover. Refuses when nothing is awaiting cutover, so promoting early or
+    /// twice can never send all traffic to a slot without healthy instances.
     pub async fn promote_blue_green(&self, name: &str) -> anyhow::Result<Slot> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query("SELECT active_slot FROM services WHERE name = $1 FOR UPDATE")
+        sqlx::query("SELECT 1 FROM services WHERE name = $1 FOR UPDATE")
             .bind(name)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| anyhow!("service '{name}' not found"))?;
-        let current = Slot::parse(&row.get::<String, _>("active_slot")).unwrap_or(Slot::Blue);
-        let next = current.other();
+        let dep = sqlx::query(
+            "SELECT id, target_slot FROM deployments WHERE service_name = $1 AND status = 'awaiting_cutover' ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            anyhow!(
+                "service '{name}' has no blue-green deployment awaiting cutover; wait until its new slot is healthy"
+            )
+        })?;
+        let dep_id: i64 = dep.get("id");
+        let target: String = dep.get("target_slot");
+        let next = Slot::parse(&target).ok_or_else(|| anyhow!("invalid slot '{target}'"))?;
         // Flipping traffic to a slot with no healthy instances would 503 every request
         // until replacements boot, so refuse it.
         let healthy_in_next: i64 = sqlx::query_scalar(
@@ -933,9 +1017,9 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "UPDATE deployments SET status = 'succeeded', finished_at = now() WHERE service_name = $1 AND status IN ('in_progress', 'awaiting_cutover')",
+            "UPDATE deployments SET status = 'succeeded', finished_at = now() WHERE id = $1",
         )
-        .bind(name)
+        .bind(dep_id)
         .execute(&mut *tx)
         .await?;
         Self::bump_revision(&mut tx).await?;
@@ -1340,6 +1424,8 @@ impl Store {
             status,
             DeploymentStatus::Succeeded | DeploymentStatus::RolledBack | DeploymentStatus::Failed
         );
+        // Only active deployments move, so a stale leader can never reopen one that was
+        // promoted, superseded or rolled back meanwhile.
         sqlx::query(
             r#"
             UPDATE deployments
@@ -1347,7 +1433,7 @@ impl Store {
                 failure_reason = COALESCE($3, failure_reason),
                 failure_log_tail = COALESCE($4, failure_log_tail),
                 finished_at = CASE WHEN $5 THEN now() ELSE finished_at END
-            WHERE id = $1
+            WHERE id = $1 AND status IN ('in_progress', 'awaiting_cutover')
             "#,
         )
         .bind(id)
@@ -1522,6 +1608,16 @@ impl Store {
         rows.into_iter().map(row_to_cron_run).collect()
     }
 
+    /// Every `starting` or `running` cron run across all jobs and nodes.
+    pub async fn list_all_active_cron_runs(&self) -> anyhow::Result<Vec<CronRun>> {
+        let rows = sqlx::query(
+            "SELECT * FROM cron_runs WHERE status IN ('starting', 'running') ORDER BY started_at",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(row_to_cron_run).collect()
+    }
+
     /// Fails every unfinished cron run owned by `node_id`. Called when a node agent starts:
     /// its previous process can no longer track those runs, so they would otherwise stay
     /// `running` until a later tick of the same job reaps them.
@@ -1661,6 +1757,32 @@ impl Store {
                 created_at: r.get("created_at"),
             })
             .collect())
+    }
+
+    /// Deletes old operational history in bounded batches: ended instances after 14 days,
+    /// finished cron runs and events after 30 days, and finished deployments after 90 days
+    /// (always keeping each service's latest 20, which image GC and rollback read).
+    /// Returns the number of rows removed.
+    pub async fn prune_history(&self) -> anyhow::Result<u64> {
+        let statements = [
+            "DELETE FROM instances WHERE id IN (SELECT id FROM instances WHERE status IN ('stopped', 'failed') AND updated_at < now() - interval '14 days' LIMIT 5000)",
+            "DELETE FROM cron_runs WHERE id IN (SELECT id FROM cron_runs WHERE status NOT IN ('starting', 'running') AND started_at < now() - interval '30 days' LIMIT 5000)",
+            "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE created_at < now() - interval '30 days' LIMIT 5000)",
+            r#"DELETE FROM deployments WHERE id IN (
+                SELECT id FROM (
+                    SELECT id, finished_at,
+                           row_number() OVER (PARTITION BY service_name ORDER BY created_at DESC) AS rn
+                    FROM deployments
+                ) ranked
+                WHERE rn > 20 AND finished_at < now() - interval '90 days'
+                LIMIT 5000
+            )"#,
+        ];
+        let mut removed = 0;
+        for sql in statements {
+            removed += sqlx::query(sql).execute(&self.pool).await?.rows_affected();
+        }
+        Ok(removed)
     }
 
     // ---- Admin UI ----

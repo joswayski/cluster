@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
@@ -11,7 +11,11 @@ pub struct RouteStats {
     pub status_2xx: u64,
     pub status_4xx: u64,
     pub status_5xx: u64,
+    /// Sum of latencies over `latency_samples` requests. Upgraded connections (`101`)
+    /// count as requests but not as latency samples, since their duration is the
+    /// session length.
     pub total_latency_ms: u64,
+    pub latency_samples: u64,
     pub max_latency_ms: u64,
 }
 
@@ -31,7 +35,11 @@ pub struct RouteMetrics {
     stats: Mutex<HashMap<String, RouteStats>>,
     pending_events: Mutex<Vec<RequestMetricEvent>>,
     record_events: AtomicBool,
+    dropped_events: AtomicU64,
 }
+
+/// Events buffered between Axiom flushes; further events are counted and dropped.
+const MAX_PENDING_EVENTS: usize = 4096;
 
 impl RouteMetrics {
     pub fn new() -> Arc<Self> {
@@ -53,21 +61,29 @@ impl RouteMetrics {
     ) {
         {
             let mut map = self.stats.lock().unwrap();
-            let entry = map.entry(route.to_string()).or_default();
+            if !map.contains_key(route) {
+                map.insert(route.to_string(), RouteStats::default());
+            }
+            let Some(entry) = map.get_mut(route) else {
+                return;
+            };
             entry.requests += 1;
             match status {
-                200..=399 => entry.status_2xx += 1,
+                100..=399 => entry.status_2xx += 1,
                 400..=499 => entry.status_4xx += 1,
                 _ => entry.status_5xx += 1,
             }
-            entry.total_latency_ms += latency_ms;
-            if latency_ms > entry.max_latency_ms {
-                entry.max_latency_ms = latency_ms;
+            if status != 101 {
+                entry.total_latency_ms += latency_ms;
+                entry.latency_samples += 1;
+                entry.max_latency_ms = entry.max_latency_ms.max(latency_ms);
             }
         }
         if self.record_events.load(Ordering::Relaxed) {
             let mut events = self.pending_events.lock().unwrap();
-            if events.len() < 4096 {
+            if events.len() >= MAX_PENDING_EVENTS {
+                self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            } else {
                 events.push(RequestMetricEvent {
                     _time: Utc::now().to_rfc3339(),
                     node_id: node_id.to_string(),
@@ -94,22 +110,39 @@ impl RouteMetrics {
     pub fn spawn_axiom_flusher(self: Arc<Self>, token: String, dataset: String) {
         self.enable_event_recording();
         tokio::spawn(async move {
-            let client = reqwest::Client::new();
+            let client = match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+            {
+                Ok(client) => client,
+                Err(err) => {
+                    warn!(error = %err, "failed to build Axiom client; proxy metrics flushing disabled");
+                    return;
+                }
+            };
             let url = format!("https://api.axiom.co/v1/datasets/{dataset}/ingest");
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
             loop {
                 interval.tick().await;
+                let dropped = self.dropped_events.swap(0, Ordering::Relaxed);
+                if dropped > 0 {
+                    warn!(
+                        dropped,
+                        "proxy metrics event buffer was full; events dropped since last flush"
+                    );
+                }
                 let batch = self.drain_events();
                 if batch.is_empty() {
                     continue;
                 }
-                if let Err(err) = client
+                let result = client
                     .post(&url)
                     .bearer_auth(&token)
                     .json(&batch)
                     .send()
                     .await
-                {
+                    .and_then(reqwest::Response::error_for_status);
+                if let Err(err) = result {
                     warn!(error = %err, "failed to flush proxy metrics batch to Axiom");
                 }
             }
@@ -133,5 +166,31 @@ mod tests {
         let events = metrics.drain_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].latency_ms, 7);
+    }
+
+    #[test]
+    fn websocket_upgrades_succeed_without_latency_samples() {
+        let metrics = RouteMetrics::new();
+        metrics.record("node-1", "gw", "caper.chat/ws", "i1", 101, 3_600_000);
+        metrics.record("node-1", "gw", "caper.chat/ws", "i1", 200, 4);
+        metrics.record("node-1", "gw", "caper.chat/ws", "", 503, 1);
+        let stats = &metrics.snapshot()["caper.chat/ws"];
+        assert_eq!(stats.requests, 3);
+        assert_eq!(stats.status_2xx, 2);
+        assert_eq!(stats.status_5xx, 1);
+        assert_eq!(stats.latency_samples, 2);
+        assert_eq!(stats.total_latency_ms, 5);
+        assert_eq!(stats.max_latency_ms, 4);
+    }
+
+    #[test]
+    fn counts_events_dropped_when_buffer_full() {
+        let metrics = RouteMetrics::new();
+        metrics.enable_event_recording();
+        for _ in 0..MAX_PENDING_EVENTS + 3 {
+            metrics.record("node-1", "svc", "r", "i1", 200, 1);
+        }
+        assert_eq!(metrics.drain_events().len(), MAX_PENDING_EVENTS);
+        assert_eq!(metrics.dropped_events.load(Ordering::Relaxed), 3);
     }
 }
