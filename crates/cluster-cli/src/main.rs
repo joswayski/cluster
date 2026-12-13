@@ -1,6 +1,7 @@
 use anyhow::{Context, anyhow};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
+use cluster_agent::admin::CfAccessConfig;
 use cluster_agent::iam::LocalIamBroker;
 use cluster_agent::reconciler::AgentConfig;
 use cluster_agent::secrets::{AwsSecretsProvider, MemorySecretsProvider, SecretProvider};
@@ -82,6 +83,12 @@ struct JoinArgs {
     axiom_token: Option<String>,
     #[arg(long, env = "AXIOM_DATASET")]
     axiom_dataset: Option<String>,
+    /// Allowed email for Cloudflare Access Admin UI auth (requires loopback admin_bind + aud)
+    #[arg(long, env = "CLUSTER_UI_CF_ACCESS_EMAIL")]
+    ui_cf_access_email: Option<String>,
+    /// Cloudflare Access application AUD tag for Admin UI auth
+    #[arg(long, env = "CLUSTER_UI_CF_ACCESS_AUD")]
+    ui_cf_access_aud: Option<String>,
     /// Use in-memory mock runtime & secrets (for local dry runs without Podman/AWS)
     #[arg(long)]
     dev_memory: bool,
@@ -296,6 +303,8 @@ async fn async_main() -> anyhow::Result<()> {
                 scratch_root,
                 axiom_token,
                 axiom_dataset,
+                ui_cf_access_email,
+                ui_cf_access_aud,
                 dev_memory,
                 print_systemd,
             } = *args;
@@ -365,6 +374,16 @@ async fn async_main() -> anyhow::Result<()> {
                 )
             };
 
+            let ui_cf_access = match (ui_cf_access_email, ui_cf_access_aud) {
+                (Some(email), Some(aud)) if !email.trim().is_empty() && !aud.trim().is_empty() => {
+                    Some(CfAccessConfig {
+                        allowed_email: email.trim().to_string(),
+                        aud: aud.trim().to_string(),
+                    })
+                }
+                _ => None,
+            };
+
             let opts = DaemonOptions {
                 agent_config: AgentConfig {
                     node_id,
@@ -381,6 +400,7 @@ async fn async_main() -> anyhow::Result<()> {
                 proxy_binds,
                 admin_bind,
                 admin_token: cli.admin_token,
+                ui_cf_access,
                 axiom_token,
                 axiom_dataset,
             };

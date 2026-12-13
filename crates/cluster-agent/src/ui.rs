@@ -10,7 +10,7 @@
 //! Responses never contain secret values or env values: services and cron jobs expose
 //! env keys, secret refs, and version digests only.
 
-use crate::admin::{AdminState, LogsQuery, check_auth, local_logs};
+use crate::admin::{AdminState, LogsQuery, check_ui_auth, local_logs};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -86,16 +86,16 @@ fn asset(body: &'static str, content_type: &'static str) -> Response {
         .into_response()
 }
 
-/// The UI only runs with a configured admin token, even though the older
-/// admin endpoints stay open on token-less dev nodes.
+/// The UI requires either `CLUSTER_ADMIN_TOKEN` or loopback Cloudflare Access config
+/// (`CLUSTER_UI_CF_ACCESS_EMAIL` + `CLUSTER_UI_CF_ACCESS_AUD`).
 fn require_token(headers: &HeaderMap, st: &AdminState) -> Result<(), (StatusCode, &'static str)> {
-    if st.auth_token.is_none() {
+    if st.auth_token.is_none() && st.cf_access.is_none() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "admin UI disabled: start the node with CLUSTER_ADMIN_TOKEN",
+            "admin UI disabled: configure CLUSTER_ADMIN_TOKEN or Cloudflare Access",
         ));
     }
-    check_auth(headers, &st.auth_token).map_err(|s| (s, "invalid admin token"))
+    check_ui_auth(headers, st).map_err(|s| (s, "unauthorized"))
 }
 
 fn json_response(body: Bytes) -> Response {

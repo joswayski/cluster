@@ -5,7 +5,7 @@ pub mod reconciler;
 pub mod secrets;
 pub mod ui;
 
-use crate::admin::{AdminState, build_admin_router};
+use crate::admin::{AdminState, CfAccessConfig, build_admin_router};
 use crate::cron_runner::CronRunner;
 use crate::iam::LocalIamBroker;
 use crate::reconciler::{Agent, AgentConfig};
@@ -23,6 +23,7 @@ pub struct DaemonOptions {
     pub proxy_binds: Vec<String>,
     pub admin_bind: String,
     pub admin_token: Option<String>,
+    pub ui_cf_access: Option<CfAccessConfig>,
     pub axiom_token: Option<String>,
     pub axiom_dataset: Option<String>,
 }
@@ -109,11 +110,36 @@ pub async fn run_daemon(
     });
 
     // 3. Spawn Tailscale/VPC admin HTTP+WS server.
+    // Only trust Cloudflare Access headers when the admin API listens on loopback
+    // (where local `cloudflared` has already cryptographically verified the Access JWT).
+    let is_loopback_admin = opts
+        .admin_bind
+        .parse::<std::net::SocketAddr>()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+    let cf_access = match opts.ui_cf_access {
+        Some(cfg) if is_loopback_admin => {
+            info!(
+                email = %cfg.allowed_email,
+                "enabled Cloudflare Access auth for Admin UI on loopback admin listener"
+            );
+            Some(cfg)
+        }
+        Some(_) => {
+            warn!(
+                bind = %opts.admin_bind,
+                "ignoring CLUSTER_UI_CF_ACCESS_* because admin_bind is not loopback"
+            );
+            None
+        }
+        None => None,
+    };
     let admin_router = build_admin_router(AdminState {
         agent: agent.clone(),
         cron: cron.clone(),
         metrics,
         auth_token: opts.admin_token,
+        cf_access,
         ui: Default::default(),
     });
     let admin_listener = tokio::net::TcpListener::bind(&opts.admin_bind).await?;

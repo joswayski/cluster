@@ -7,6 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use chrono::Utc;
 use cluster_proxy::RouteMetrics;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -14,12 +15,19 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[derive(Debug, Clone)]
+pub struct CfAccessConfig {
+    pub allowed_email: String,
+    pub aud: String,
+}
+
 #[derive(Clone)]
 pub struct AdminState {
     pub agent: Arc<Agent>,
     pub cron: Arc<CronRunner>,
     pub metrics: Arc<RouteMetrics>,
     pub auth_token: Option<String>,
+    pub cf_access: Option<CfAccessConfig>,
     pub ui: Arc<crate::ui::UiState>,
 }
 
@@ -93,6 +101,98 @@ pub(crate) fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Resu
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+/// Authorizes Admin UI endpoints (read-only views plus `secrets/sync` and `cron/run`) via
+/// either the bearer `CLUSTER_ADMIN_TOKEN` OR verified Cloudflare Access headers forwarded
+/// by local `cloudflared` on loopback (never used for `exec`, raw `logs`, or `metrics`).
+pub(crate) fn check_ui_auth(headers: &HeaderMap, st: &AdminState) -> Result<(), StatusCode> {
+    if st.auth_token.is_some() && check_auth(headers, &st.auth_token).is_ok() {
+        return Ok(());
+    }
+    if let Some(cfg) = &st.cf_access
+        && check_cf_access_headers(headers, cfg, Utc::now().timestamp())
+    {
+        return Ok(());
+    }
+    Err(StatusCode::UNAUTHORIZED)
+}
+
+fn check_cf_access_headers(headers: &HeaderMap, cfg: &CfAccessConfig, now_unix: i64) -> bool {
+    let Some(email_hdr) = headers
+        .get("cf-access-authenticated-user-email")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    if !email_hdr.trim().eq_ignore_ascii_case(&cfg.allowed_email) {
+        return false;
+    }
+
+    let Some(jwt) = headers
+        .get("cf-access-jwt-assertion")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mut parts = jwt.split('.');
+    let (Some(_hdr), Some(payload_b64), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if sig.is_empty() {
+        return false;
+    }
+    let Some(payload_bytes) = decode_base64url(payload_b64) else {
+        return false;
+    };
+    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&payload_bytes) else {
+        return false;
+    };
+    let Some(claim_email) = claims.get("email").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if !claim_email.eq_ignore_ascii_case(&cfg.allowed_email) {
+        return false;
+    }
+    let Some(exp) = claims.get("exp").and_then(|v| v.as_i64()) else {
+        return false;
+    };
+    if exp <= now_unix {
+        return false;
+    }
+    match claims.get("aud") {
+        Some(serde_json::Value::String(s)) => s == &cfg.aud,
+        Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(&cfg.aud)),
+        _ => false,
+    }
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 async fn handle_healthz(State(st): State<AdminState>) -> impl IntoResponse {
@@ -237,7 +337,9 @@ async fn handle_secrets_sync(
     headers: HeaderMap,
     Query(q): Query<SyncSecretsQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    check_auth(&headers, &st.auth_token)?;
+    if st.auth_token.is_some() || st.cf_access.is_some() {
+        check_ui_auth(&headers, &st)?;
+    }
     let updated = st
         .agent
         .sync_secrets_once(q.service.as_deref())
@@ -251,11 +353,114 @@ async fn handle_cron_run(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    check_auth(&headers, &st.auth_token)?;
+    if st.auth_token.is_some() || st.cf_access.is_some() {
+        check_ui_auth(&headers, &st)?;
+    }
     let started = st
         .cron
         .run_now(&name)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
     Ok(axum::Json(json!({ "started": started, "cron_job": name })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn make_jwt(payload: &serde_json::Value) -> String {
+        fn b64url(data: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::new();
+            let mut i = 0;
+            while i < data.len() {
+                let b0 = data[i];
+                let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+                let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+                let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                if i + 1 < data.len() {
+                    out.push(TABLE[((n >> 6) & 63) as usize] as char);
+                }
+                if i + 2 < data.len() {
+                    out.push(TABLE[(n & 63) as usize] as char);
+                }
+                i += 3;
+            }
+            out
+        }
+        format!(
+            "{}.{}.fakesig",
+            b64url(br#"{"alg":"RS256"}"#),
+            b64url(&serde_json::to_vec(payload).unwrap())
+        )
+    }
+
+    #[test]
+    fn cf_access_checks_email_aud_and_expiry() {
+        let cfg = CfAccessConfig {
+            allowed_email: "contact@josevalerio.com".into(),
+            aud: "aud-123".into(),
+        };
+        let now = 1_800_000_000;
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "cf-access-authenticated-user-email",
+            HeaderValue::from_static("Contact@JoseValerio.com"),
+        );
+        hdrs.insert(
+            "cf-access-jwt-assertion",
+            HeaderValue::from_str(&make_jwt(&json!({
+                "email": "contact@josevalerio.com",
+                "aud": ["aud-123"],
+                "exp": now + 600
+            })))
+            .unwrap(),
+        );
+        assert!(check_cf_access_headers(&hdrs, &cfg, now));
+
+        // Expired token rejected
+        hdrs.insert(
+            "cf-access-jwt-assertion",
+            HeaderValue::from_str(&make_jwt(&json!({
+                "email": "contact@josevalerio.com",
+                "aud": ["aud-123"],
+                "exp": now - 1
+            })))
+            .unwrap(),
+        );
+        assert!(!check_cf_access_headers(&hdrs, &cfg, now));
+
+        // Wrong audience rejected
+        hdrs.insert(
+            "cf-access-jwt-assertion",
+            HeaderValue::from_str(&make_jwt(&json!({
+                "email": "contact@josevalerio.com",
+                "aud": ["other-app"],
+                "exp": now + 600
+            })))
+            .unwrap(),
+        );
+        assert!(!check_cf_access_headers(&hdrs, &cfg, now));
+
+        // Wrong email rejected
+        hdrs.insert(
+            "cf-access-authenticated-user-email",
+            HeaderValue::from_static("attacker@example.com"),
+        );
+        hdrs.insert(
+            "cf-access-jwt-assertion",
+            HeaderValue::from_str(&make_jwt(&json!({
+                "email": "attacker@example.com",
+                "aud": ["aud-123"],
+                "exp": now + 600
+            })))
+            .unwrap(),
+        );
+        assert!(!check_cf_access_headers(&hdrs, &cfg, now));
+    }
 }

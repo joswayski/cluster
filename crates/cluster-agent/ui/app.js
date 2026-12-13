@@ -13,6 +13,7 @@ const TABS = [
 
 const S = {
   token: localStorage.getItem(TOKEN_KEY) || '',
+  needsLogin: false,
   data: null, fetchedAt: 0, error: '',
   metrics: null, prevMetrics: null,
   view: 'overview', paused: false, filter: '', topoSel: null,
@@ -96,23 +97,30 @@ function link(label, onclick) { return h('a', { href: '#', class: 'lnk', onclick
 
 // ---------- API ----------
 async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { authorization: 'Bearer ' + S.token, ...(opts.headers || {}) } });
-  if (res.status === 401) { logout('That token was rejected.'); throw new Error('unauthorized'); }
+  const headers = { ...(opts.headers || {}) };
+  if (S.token) headers.authorization = 'Bearer ' + S.token;
+  const res = await fetch(path, { ...opts, headers });
+  if (res.status === 401) {
+    const hadToken = Boolean(S.token);
+    logout(hadToken ? 'That token was rejected.' : '');
+    throw new Error('unauthorized');
+  }
   if (!res.ok) throw new Error((await res.text()) || res.status + ' ' + res.statusText);
   return res;
 }
 
 async function refresh() {
-  if (!S.token) return;
+  if (S.needsLogin && !S.token) return;
   try {
     const res = await api('/v1/ui/overview');
+    S.needsLogin = false;
     S.data = await res.json();
     S.fetchedAt = Date.now();
     S.error = '';
   } catch (e) {
     if (e.message !== 'unauthorized') S.error = e.message;
   }
-  if (['routes', 'topology', 'overview'].includes(S.view)) await refreshMetrics();
+  if (['routes', 'topology', 'overview'].includes(S.view) && !S.needsLogin) await refreshMetrics();
   render();
 }
 
@@ -236,6 +244,7 @@ function go(view) { location.hash = view; }
 
 function logout(msg) {
   S.token = '';
+  S.needsLogin = true;
   localStorage.removeItem(TOKEN_KEY);
   S.data = null;
   renderLogin(msg);
@@ -249,6 +258,7 @@ function renderLogin(msg) {
   const form = h('form', { class: 'login', onsubmit: (e) => {
     e.preventDefault();
     S.token = input.value.trim();
+    S.needsLogin = false;
     localStorage.setItem(TOKEN_KEY, S.token);
     refresh();
   } },
@@ -269,7 +279,7 @@ function renderChrome() {
     h('span', { title: 'Node serving this page' }, 'via ' + d.served_by),
     h('span', { class: snapAge > 10 ? 'warn' : '', title: 'Age of the snapshot this node reconciles from' }, 'snapshot ' + dur(snapAge)),
     btn(S.paused ? 'Resume' : 'Pause', () => { S.paused = !S.paused; render(); }, 'ghost'),
-    btn('Sign out', () => logout(), 'ghost'),
+    S.token ? btn('Sign out', () => logout(), 'ghost') : h('a', { href: '/cdn-cgi/access/logout', class: 'btn ghost' }, 'Sign out'),
   );
   const banners = [];
   if (S.error) banners.push(h('div', { class: 'banner err' }, 'Refresh failed: ' + S.error + ' (showing last data)'));
@@ -278,7 +288,7 @@ function renderChrome() {
 }
 
 function render() {
-  if (!S.token) return renderLogin();
+  if (S.needsLogin && !S.token) return renderLogin();
   if (!S.data) {
     $('view').replaceChildren(h('p', { class: S.error ? 'err pad' : 'empty pad' }, S.error ? 'Could not load the cluster: ' + S.error : 'Loading…'));
     return;
