@@ -124,6 +124,8 @@ type PullReceiver = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 const PULL_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 /// Failed instances within this window slow down rescheduling of the same generation.
 const CRASH_WINDOW_SECS: i64 = 600;
+/// How long a node stays silent before the leader removes it from the cluster.
+const DEPARTED_NODE_SECS: i64 = 3600;
 const CRASH_BACKOFF_BASE_SECS: f64 = 5.0;
 const CRASH_BACKOFF_MAX_SECS: f64 = 300.0;
 
@@ -514,6 +516,35 @@ impl Agent {
             }
         }
 
+        // Forget nodes that have been silent for an hour and hold nothing: a replaced
+        // machine comes back under a new node ID, so the old row would stay offline forever.
+        for node in &snapshot.nodes {
+            if matches!(node.status, NodeStatus::Offline | NodeStatus::Draining)
+                && Utc::now() - node.last_heartbeat_at > Duration::seconds(DEPARTED_NODE_SECS)
+            {
+                match self.store.remove_node(&node.id).await {
+                    Ok(()) => {
+                        mutated = true;
+                        info!(node = %node.id, "removed node that stopped heartbeating an hour ago");
+                        let _ = self
+                            .store
+                            .record_event(
+                                "node.removed",
+                                None,
+                                Some(&node.id),
+                                None,
+                                "Node silent for an hour; removed",
+                                json!({}),
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::debug!(node = %node.id, error = %err, "departed node not removable yet")
+                    }
+                }
+            }
+        }
+
         if ready_nodes.is_empty() {
             return Ok(mutated);
         }
@@ -753,6 +784,56 @@ impl Agent {
             }
         }
 
+        // 1b. Rebalance a settled spread service: a node that joined later (such as a
+        // replacement for a dead one) would otherwise stay empty until the next deploy. Surge
+        // one replica onto the least-used Ready node; the excess scale-down in step 3 then
+        // drains one from the busiest node. Waits while anything is starting or draining, so
+        // a move finishes before the next one is judged, and never moves a single replica.
+        if active_dep.is_none()
+            && svc.spread_across_nodes
+            && svc.replicas >= 2
+            && desired_starting_count == 0
+            && desired_healthy_count == svc.replicas
+            && all_live.len() == desired_live.len()
+        {
+            let mut on_node: HashMap<String, usize> =
+                ready_nodes.iter().map(|n| (n.id.clone(), 0)).collect();
+            for inst in &desired_live {
+                *on_node.entry(inst.node_id.clone()).or_default() += 1;
+            }
+            let most = on_node.values().max().copied().unwrap_or(0);
+            let least = on_node.values().min().copied().unwrap_or(0);
+            // Rebalancing is optional: after any crash of this generation in the crash
+            // window, leave the spread alone rather than risk feeding a crash loop.
+            if most >= least + 2
+                && self
+                    .store
+                    .recent_instance_failures(
+                        &svc.name,
+                        svc.desired_generation,
+                        Duration::seconds(CRASH_WINDOW_SECS),
+                    )
+                    .await?
+                    .0
+                    == 0
+                && let Some(node) = choose_node(ready_nodes, &on_node, load_by_node, true)
+            {
+                let inst = new_instance(
+                    &svc.name,
+                    &node,
+                    target_slot,
+                    svc.desired_generation,
+                    &svc.image,
+                    &svc.config_hash,
+                    &svc.secrets_digest,
+                );
+                self.store.insert_instance(&inst).await?;
+                mutated = true;
+                *load_by_node.entry(node.clone()).or_default() += 1;
+                info!(service = %svc.name, instance = %inst.id, node = %node, most, least, "rebalancing replica onto under-used node");
+            }
+        }
+
         // 2. Blue-green: once all replicas on the inactive target_slot are Healthy, mark AwaitingCutover.
         if let Some(dep) = active_dep
             && svc.strategy == DeployStrategy::BlueGreen
@@ -836,15 +917,31 @@ impl Agent {
                 info!(service = %svc.name, instance = %inst.id, "started sequential drain for outdated instance");
             }
         } else if desired_healthy_count > svc.replicas {
-            // Scale-down of excess current-gen instances.
+            // Scale-down of excess current-gen instances, each from the node holding the most
+            // replicas of this service, so a rebalance surge (1b) ends evenly spread.
             let excess = (desired_healthy_count - svc.replicas) as usize;
-            for inst in desired_live
+            let mut on_node: HashMap<&str, usize> = HashMap::new();
+            for inst in &desired_live {
+                *on_node.entry(inst.node_id.as_str()).or_default() += 1;
+            }
+            let mut healthy: Vec<&Instance> = desired_live
                 .iter()
+                .copied()
                 .filter(|i| i.status == InstanceStatus::Healthy)
-                .take(excess)
-            {
+                .collect();
+            for _ in 0..excess {
+                let Some(pos) =
+                    (0..healthy.len()).max_by_key(|&k| on_node[healthy[k].node_id.as_str()])
+                else {
+                    break;
+                };
+                let inst = healthy.swap_remove(pos);
+                if let Some(count) = on_node.get_mut(inst.node_id.as_str()) {
+                    *count -= 1;
+                }
                 self.store.start_instance_drain(&inst.id).await?;
                 mutated = true;
+                info!(service = %svc.name, instance = %inst.id, node = %inst.node_id, "draining excess instance");
             }
         }
 

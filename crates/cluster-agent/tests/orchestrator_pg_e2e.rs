@@ -754,6 +754,25 @@ drain_seconds = 0
         InstanceStatus::Healthy,
         "the only replica left serving must not be drained"
     );
+
+    // An hour later the silent node is forgotten; the others stay.
+    sqlx::query(
+        "UPDATE nodes SET last_heartbeat_at = now() - interval '61 minutes' WHERE id = 'node-3'",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    leader.reconcile_once().await.unwrap();
+    leader.reconcile_once().await.unwrap();
+    let nodes: Vec<String> = store
+        .list_nodes()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    assert!(!nodes.contains(&"node-3".to_string()), "{nodes:?}");
+    assert!(nodes.contains(&"node-2".to_string()), "{nodes:?}");
 }
 
 async fn tick(agents: &[&Agent], rounds: usize) {
@@ -971,4 +990,132 @@ async fn added_column_does_not_break_prepared_statements() {
         .unwrap();
     applied.unwrap();
     listed.unwrap();
+}
+
+#[tokio::test]
+async fn spread_services_rebalance_onto_nodes_that_join_later() {
+    let Some((_db, store)) = setup_test_store().await else {
+        eprintln!("skipping Postgres e2e test (set TEST_DATABASE_URL to run)");
+        return;
+    };
+    let secrets = Arc::new(MemorySecretsProvider::new());
+    let agent = |node: &str, ip: &str| {
+        make_agent(
+            node,
+            ip,
+            store.clone(),
+            Arc::new(MemoryRuntime::new()),
+            secrets.clone(),
+            0,
+        )
+    };
+    let (a, b, c) = (
+        agent("node-a", "10.0.1.10"),
+        agent("node-b", "10.0.2.10"),
+        agent("node-c", "10.0.3.10"),
+    );
+    a.register_node().await.unwrap();
+    let manifest = ClusterManifest::parse_toml(
+        r#"
+[services.api]
+image = "ecr/api:v1"
+replicas = 2
+drain_seconds = 0
+spread_across_nodes = true
+
+[services.trio]
+image = "ecr/trio:v1"
+replicas = 3
+drain_seconds = 0
+spread_across_nodes = true
+
+[services.solo]
+image = "ecr/solo:v1"
+replicas = 1
+drain_seconds = 0
+spread_across_nodes = true
+
+[cron.nightly]
+schedule = "0 4 * * *"
+timezone = "UTC"
+image = "ecr/api:v1"
+"#,
+    )
+    .unwrap();
+    for (name, spec) in &manifest.services {
+        store.apply_service(name, spec).await.unwrap();
+    }
+    for (name, job) in &manifest.cron {
+        store.apply_cron_job(name, job).await.unwrap();
+    }
+    tick(&[&a], 3).await;
+
+    // Replicas per node, sorted by node id, plus every live instance id.
+    let spread = |service: &'static str| {
+        let store = store.clone();
+        async move {
+            let live = live(&store, service).await;
+            assert!(
+                live.iter().all(|i| i.status == InstanceStatus::Healthy),
+                "{service}: {live:?}"
+            );
+            let mut per_node = std::collections::BTreeMap::new();
+            for inst in &live {
+                *per_node.entry(inst.node_id.clone()).or_insert(0) += 1;
+            }
+            let ids: std::collections::BTreeSet<String> = live.into_iter().map(|i| i.id).collect();
+            (per_node.into_values().collect::<Vec<i32>>(), ids)
+        }
+    };
+    assert_eq!(spread("api").await.0, vec![2]);
+    assert_eq!(spread("trio").await.0, vec![3]);
+    let (_, solo_ids) = spread("solo").await;
+
+    // Two empty nodes join (as when AWS replaces dead ones): (2,0,0) settles at (1,1,0)
+    // and (3,0,0) at (1,1,1), one surge-then-drain move at a time.
+    b.register_node().await.unwrap();
+    c.register_node().await.unwrap();
+    tick(&[&a, &b, &c], 20).await;
+    let (api, api_ids) = spread("api").await;
+    let (trio, trio_ids) = spread("trio").await;
+    assert_eq!(api, vec![1, 1]);
+    assert_eq!(trio, vec![1, 1, 1]);
+
+    // Balanced spreads stay put, and a single replica never moves.
+    tick(&[&a, &b, &c], 6).await;
+    assert_eq!(spread("api").await.1, api_ids);
+    assert_eq!(spread("trio").await.1, trio_ids);
+    assert_eq!(spread("solo").await.1, solo_ids);
+    // Exactly one surge per move: api moved once and trio twice, nothing flapped.
+    let ever = |service: &'static str| {
+        let store = store.clone();
+        async move {
+            store
+                .list_instances(Some(service), false)
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+    assert_eq!((ever("api").await, ever("trio").await), (3, 5));
+
+    // A draining node leaves due cron ticks to its ready peers.
+    store
+        .set_node_status("node-c", NodeStatus::Draining)
+        .await
+        .unwrap();
+    let cron = |node: &str| {
+        CronRunner::new(
+            node.into(),
+            "10.0.9.10".into(),
+            9444,
+            store.clone(),
+            Arc::new(MemoryRuntime::new()),
+            secrets.clone(),
+            LocalIamBroker::new(None),
+        )
+    };
+    let due = Utc.with_ymd_and_hms(2026, 6, 1, 4, 0, 10).unwrap();
+    assert_eq!(cron("node-c").tick_at(due).await.unwrap(), 0);
+    assert_eq!(cron("node-a").tick_at(due).await.unwrap(), 1);
 }

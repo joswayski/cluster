@@ -214,7 +214,18 @@ enum Commands {
     },
 
     /// Gracefully shift workloads off a node before maintenance or replacement
-    Drain { node: String },
+    Drain {
+        node: String,
+        /// Wait until the node runs no live instances or cron runs
+        #[arg(long)]
+        wait: bool,
+        /// Seconds `--wait` waits before failing
+        #[arg(long, default_value_t = 900, requires = "wait")]
+        timeout: u64,
+    },
+
+    /// Return a draining node to service so the leader schedules onto it again
+    Undrain { node: String },
 
     /// Remove a drained or offline node from the cluster
     Remove { node: String },
@@ -1129,7 +1140,11 @@ async fn dispatch_db_command(
                 }
             }
         },
-        Commands::Drain { node } => {
+        Commands::Drain {
+            node,
+            wait,
+            timeout,
+        } => {
             if !store.set_node_status(&node, NodeStatus::Draining).await? {
                 return Err(anyhow!("node '{node}' not found"));
             }
@@ -1146,6 +1161,36 @@ async fn dispatch_db_command(
             println!(
                 "Marked '{node}' as draining. Workloads will shift to ready peers before stopping."
             );
+            if wait {
+                wait_for_node_drain(store, &node, timeout).await?;
+            }
+        }
+        Commands::Undrain { node } => {
+            let status = store
+                .list_nodes()
+                .await?
+                .into_iter()
+                .find(|n| n.id == node)
+                .ok_or_else(|| anyhow!("node '{node}' not found"))?
+                .status;
+            if status != NodeStatus::Draining {
+                return Err(anyhow!(
+                    "node '{node}' is {}, not draining",
+                    status.as_str()
+                ));
+            }
+            store.set_node_status(&node, NodeStatus::Ready).await?;
+            store
+                .record_event(
+                    "node.ready",
+                    None,
+                    Some(&node),
+                    None,
+                    "Node returned to service; leader may schedule and rebalance replicas onto it",
+                    json!({}),
+                )
+                .await?;
+            println!("Marked '{node}' as ready. The leader can schedule workloads on it again.");
         }
         Commands::Remove { node } => {
             store.remove_node(&node).await?;
@@ -1274,6 +1319,55 @@ async fn wait_for_service_generation(
             ));
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+/// Polls every 2s until `node` runs no live instances and no cron runs, printing progress
+/// whenever the counts change.
+async fn wait_for_node_drain(store: &Store, node: &str, timeout_secs: u64) -> anyhow::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut last = None;
+    loop {
+        let status = store
+            .list_nodes()
+            .await?
+            .into_iter()
+            .find(|n| n.id == node)
+            .map(|n| n.status);
+        if status == Some(NodeStatus::Ready) {
+            return Err(anyhow!("'{node}' was returned to service while draining"));
+        }
+        let instances = store
+            .list_instances(None, true)
+            .await?
+            .into_iter()
+            .filter(|i| i.node_id == node)
+            .count();
+        let cron_runs = store
+            .list_all_active_cron_runs()
+            .await?
+            .into_iter()
+            .filter(|r| r.node_id == node)
+            .count();
+        let left = if cron_runs == 0 {
+            format!("{instances} live instances left")
+        } else {
+            format!("{instances} live instances and {cron_runs} cron runs left")
+        };
+        if instances == 0 && cron_runs == 0 {
+            println!("  {node}: drained");
+            return Ok(());
+        }
+        if last != Some((instances, cron_runs)) {
+            println!("  {node}: {left}");
+            last = Some((instances, cron_runs));
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(anyhow!(
+                "timed out after {timeout_secs}s waiting for '{node}' to drain ({left}); replicas only move once another ready node can take them"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
 

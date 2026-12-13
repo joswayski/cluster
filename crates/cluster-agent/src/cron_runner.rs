@@ -58,6 +58,9 @@ impl CronRunner {
         }
 
         let mut started = 0usize;
+        // Looked up only once a job is due. A draining (or offline) node leaves due ticks to
+        // its Ready peers, so `cluster drain --wait` is never held up by a run started late.
+        let mut node_ready = None;
         for job in &jobs {
             if job.suspended {
                 continue;
@@ -76,6 +79,16 @@ impl CronRunner {
             let Some(scheduled_at) = due_tick_for_job(job, now) else {
                 continue;
             };
+            if node_ready.is_none() {
+                let nodes = self.store.list_nodes().await?;
+                node_ready =
+                    Some(nodes.iter().any(|n| {
+                        n.id == self.node_id && n.status == cluster_core::NodeStatus::Ready
+                    }));
+            }
+            if node_ready == Some(false) {
+                break;
+            }
             // One job's failure (e.g. a Postgres blip while reaping) must not skip the rest.
             match self.try_launch_job(job, scheduled_at, true).await {
                 Ok(true) => started += 1,

@@ -22,6 +22,7 @@ node scripts/generate-architecture-diagram.mjs
 - **ECS-style per-app AWS IAM**: serves short-lived `sts:AssumeRole` credentials per container at `169.254.170.2:9444` while blocking EC2 IMDS (`169.254.169.254`) from containers.
 - **First-class rolling and blue-green deploys** with automatic rollback that restores the service's full previous runtime config (image, command, env, secret refs, IAM role, port, resources), `depends_on` start ordering, and persisted crash/OOM log tails. Instances that never pass their health check fail after `deploy_timeout_seconds`, a crash-looping generation is replaced with exponential backoff (5s doubling to 5 minutes) instead of on every tick, and a first deploy that times out is marked failed. While a blue-green deploy awaits cutover, missing live-slot instances are refilled; `--promote` only switches to a slot that is awaiting cutover and has healthy instances.
 - **At-most-once CronJobs** enforced by Postgres `UNIQUE (cron_job_name, scheduled_at)` with explicit IANA timezones, standard Unix day-of-week numbering (`0`/`7` = Sunday), real exit-code tracking, per-job IAM roles, and mandatory start/runtime timeouts. A schedule may restrict day-of-month or day-of-week, not both.
+- **Node replacement**: a node that misses heartbeats for 20 seconds is marked offline and its replicas are rescheduled on ready nodes. Once a `spread_across_nodes` service with 2+ replicas is settled (no deployment, everything healthy and current), the leader evens it out across ready nodes, including ones that joined later: whenever one node holds at least 2 more of its replicas than another, it starts one replica on the emptiest node and then drains one from the busiest. `cluster drain <node> --wait` returns once the node runs no instances or cron runs (draining nodes start no new scheduled cron runs), so it can back a termination hook; `cluster undrain` returns a node to service.
 - **Bounded history**: the leader prunes ended instances after 14 days, cron runs and events after 30 days, and finished deployments after 90 days (keeping each service's latest 20).
 
 ## Commands
@@ -48,7 +49,8 @@ cluster secrets sync
 cluster cron list
 cluster cron run cleanup-expired-sessions
 
-cluster drain ec2-1a
+cluster drain ec2-1a --wait --timeout 900
+cluster undrain ec2-1a
 cluster remove ec2-1a
 cluster upgrade --binary /tmp/cluster --restart-service
 ```
