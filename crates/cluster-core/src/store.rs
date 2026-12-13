@@ -8,7 +8,7 @@ use crate::model::{
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
-use sqlx::{Executor, PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
+use sqlx::{AssertSqlSafe, Executor, PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
@@ -110,7 +110,7 @@ impl Store {
             })?;
 
         let create_res = admin_pool
-            .execute(format!("CREATE DATABASE \"{target_db}\"").as_str())
+            .execute(AssertSqlSafe(format!("CREATE DATABASE \"{target_db}\"")))
             .await;
         admin_pool.close().await;
 
@@ -183,7 +183,9 @@ impl Store {
                 .await
                 .context("connecting to cluster Postgres database")?;
             bootstrap
-                .execute(format!("CREATE SCHEMA IF NOT EXISTS \"{s}\"").as_str())
+                .execute(AssertSqlSafe(format!(
+                    "CREATE SCHEMA IF NOT EXISTS \"{s}\""
+                )))
                 .await
                 .with_context(|| format!("creating schema '{s}'"))?;
             bootstrap.close().await;
@@ -200,7 +202,7 @@ impl Store {
             opts = opts.after_connect(move |conn, _meta| {
                 let stmt = format!("SET search_path TO \"{s}\"");
                 Box::pin(async move {
-                    conn.execute(stmt.as_str()).await?;
+                    conn.execute(AssertSqlSafe(stmt)).await?;
                     Ok(())
                 })
             });
