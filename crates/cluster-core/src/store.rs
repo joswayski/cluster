@@ -1369,6 +1369,71 @@ impl Store {
             .collect())
     }
 
+    // ---- Admin UI ----
+
+    /// Everything the admin UI needs beyond the agent's live snapshot, in one round trip:
+    /// leader, recently ended instances, deployments, cron jobs and runs, and events.
+    /// Selects metadata only: env keys without values and no log tails, so the payload
+    /// stays small and never carries anything secret-looking.
+    pub async fn admin_ui_extras(&self) -> anyhow::Result<Value> {
+        let v: Value = sqlx::query_scalar(
+            r#"
+            SELECT json_build_object(
+              'leader', (SELECT holder_node_id FROM leases WHERE name = 'leader' AND expires_at >= now()),
+              'recent_instances', COALESCE((SELECT json_agg(t) FROM (
+                  SELECT id, service_name, node_id, slot, generation, image, config_hash, secrets_digest,
+                         host_port, container_id, status, exit_reason, exit_code,
+                         (log_tail IS NOT NULL) AS has_log_tail, drain_started_at, started_at, updated_at
+                  FROM instances WHERE status IN ('stopped', 'failed')
+                  ORDER BY updated_at DESC LIMIT 40) t), '[]'::json),
+              'deployments', COALESCE((SELECT json_agg(t) FROM (
+                  SELECT id, service_name, from_image, to_image, strategy, target_slot, generation, status,
+                         failure_reason, (failure_log_tail IS NOT NULL) AS has_log_tail, created_at, finished_at
+                  FROM deployments ORDER BY created_at DESC LIMIT 50) t), '[]'::json),
+              'cron_jobs', COALESCE((SELECT json_agg(t) FROM (
+                  SELECT name, schedule, timezone, image, command,
+                         (SELECT COALESCE(json_agg(k ORDER BY k), '[]'::json) FROM jsonb_object_keys(env_json) k) AS env_keys,
+                         secret_refs, iam_role_arn, memory_mb, concurrency_policy, missed_policy,
+                         starting_deadline_seconds, start_timeout_seconds, max_runtime_seconds,
+                         suspended, last_scheduled_at, updated_at
+                  FROM cron_jobs ORDER BY name) t), '[]'::json),
+              'cron_runs', COALESCE((SELECT json_agg(t) FROM (
+                  SELECT id, cron_job_name, scheduled_at, node_id, container_id, status, exit_code,
+                         (log_tail IS NOT NULL) AS has_log_tail, started_at, finished_at
+                  FROM cron_runs ORDER BY started_at DESC LIMIT 50) t), '[]'::json),
+              'events', COALESCE((SELECT json_agg(t) FROM (
+                  SELECT id, kind, service_name, node_id, instance_id, message, metadata, created_at
+                  FROM events ORDER BY created_at DESC, id DESC LIMIT 100) t), '[]'::json)
+            )
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(v)
+    }
+
+    pub async fn get_instance(&self, id: &str) -> anyhow::Result<Option<Instance>> {
+        let row = sqlx::query("SELECT * FROM instances WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(row_to_instance).transpose()
+    }
+
+    /// Persisted crash/failure log tail of a deployment or cron run.
+    pub async fn persisted_log_tail(&self, kind: &str, id: i64) -> anyhow::Result<Option<String>> {
+        let sql = match kind {
+            "deployment" => "SELECT failure_log_tail FROM deployments WHERE id = $1",
+            "cron_run" => "SELECT log_tail FROM cron_runs WHERE id = $1",
+            _ => return Err(anyhow!("unknown log tail kind '{kind}'")),
+        };
+        let tail: Option<Option<String>> = sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(tail.flatten())
+    }
+
     // ---- Snapshot ----
 
     pub async fn load_snapshot(&self) -> anyhow::Result<ClusterSnapshot> {

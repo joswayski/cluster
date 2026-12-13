@@ -138,6 +138,9 @@ schedule = "0 4 * * *"
 timezone = "UTC"
 image = "ecr/caper:v1"
 command = ["--cleanup"]
+
+[cron.cleanup.env]
+CLEANUP_TOKEN = "cron-env-value-must-not-leak"
 "#,
     )
     .unwrap();
@@ -441,4 +444,36 @@ command = ["--cleanup"]
         remaining_on_node1.is_empty(),
         "node-1 should be completely drained"
     );
+
+    // 8. The admin UI query returns metadata only: env keys without values and
+    //    log-tail flags instead of log text, so neither can leak through the browser.
+    let ui = store.admin_ui_extras().await.unwrap();
+    let raw = ui.to_string();
+    assert!(!raw.contains("cron-env-value-must-not-leak"));
+    assert!(!raw.contains("out of memory"));
+    assert!(!raw.contains("redis://v2-rotated"));
+    assert_eq!(
+        ui["cron_jobs"][0]["env_keys"],
+        serde_json::json!(["CLEANUP_TOKEN"])
+    );
+    assert!(
+        ui["deployments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["status"] == "rolled_back" && d["has_log_tail"] == true)
+    );
+    let rolled_back_id = ui["deployments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["status"] == "rolled_back")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let tail = store
+        .persisted_log_tail("deployment", rolled_back_id)
+        .await
+        .unwrap();
+    assert!(tail.unwrap_or_default().contains("out of memory"));
 }

@@ -3,6 +3,7 @@ pub mod cron_runner;
 pub mod iam;
 pub mod reconciler;
 pub mod secrets;
+pub mod ui;
 
 use crate::admin::{AdminState, build_admin_router};
 use crate::cron_runner::CronRunner;
@@ -29,7 +30,7 @@ pub struct DaemonOptions {
 /// Starts the full single-binary node daemon:
 /// - Pingora 0.9.0 L7 edge & internal proxy on its dedicated thread
 /// - Per-container AWS ECS-style IAM credential broker
-/// - Tailscale/VPC admin HTTP+WebSocket API (`logs`, `exec`, `secrets sync`, `cron run`)
+/// - Tailscale/VPC admin HTTP+WebSocket API (`logs`, `exec`, `secrets sync`, `cron run`) and read-only admin UI at `/ui`
 /// - Level-triggered reconciler, heartbeat, secrets sync, image GC, and CronJob loops
 pub async fn run_daemon(
     opts: DaemonOptions,
@@ -98,6 +99,7 @@ pub async fn run_daemon(
         cron: cron.clone(),
         metrics,
         auth_token: opts.admin_token,
+        ui: Default::default(),
     });
     let admin_listener = tokio::net::TcpListener::bind(&opts.admin_bind).await?;
     info!(bind = %opts.admin_bind, "node admin API listening");

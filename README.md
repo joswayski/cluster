@@ -51,6 +51,27 @@ cluster remove ec2-1a
 cluster upgrade --binary /tmp/cluster --restart-service
 ```
 
+## Admin UI
+
+Every node serves a read-only admin UI at `/ui` on its admin port (`:9443`). It shows nodes, services, live and recently ended instances, routes with blue/green weights and live Pingora metrics, deployments, cron jobs and runs, secret references and version digests, events, and a topology map from Cloudflare Tunnel through Pingora, routes, and services to instances, including `depends_on` links. A log viewer streams any instance's logs from whichever node runs it.
+
+- **It needs `CLUSTER_ADMIN_TOKEN`** on every node; without a token the UI's data endpoints return 503. You sign in with the same token the CLI uses.
+- **It never shows secret or env values.** Services and cron jobs expose env keys, secret refs, and digests only, and log tails load on demand.
+- **It costs almost nothing:** the page is ~60 KB of static files compiled into the binary, the data comes from the node's local snapshot plus one aggregate Postgres query cached for 3 seconds, and the tab polls every 5 seconds only while visible.
+- The only write actions are the existing bearer-gated `Run now` (cron) and `Sync` (secrets), each behind a confirmation.
+
+To reach it at `cluster.josevalerio.com`, add an ingress rule to each node's `cloudflared` config and protect the hostname with a Cloudflare Access application (for example, allow only your email):
+
+```yaml
+ingress:
+  - hostname: cluster.josevalerio.com
+    service: http://localhost:9443
+    path: ^/(ui.*|v1/ui/.*|v1/secrets/sync|v1/cron/.+/run)?$
+  - service: http://localhost:8080
+```
+
+The path filter keeps `exec` and the raw admin API on Tailscale only. Over Tailscale, open `http://<node-tailscale-ip>:9443/ui`.
+
 ## Architecture
 
 - `crates/cluster-core`: domain models, `cluster.toml` parser + topological `depends_on` sort, SQLx Postgres store, and atomic local disk snapshot cache.

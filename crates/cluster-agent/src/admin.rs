@@ -20,14 +20,15 @@ pub struct AdminState {
     pub cron: Arc<CronRunner>,
     pub metrics: Arc<RouteMetrics>,
     pub auth_token: Option<String>,
+    pub ui: Arc<crate::ui::UiState>,
 }
 
 #[derive(Debug, Deserialize)]
-struct LogsQuery {
+pub(crate) struct LogsQuery {
     #[serde(default = "default_tail")]
-    tail: usize,
+    pub tail: usize,
     #[serde(default)]
-    follow: bool,
+    pub follow: bool,
 }
 
 fn default_tail() -> usize {
@@ -63,6 +64,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route("/v1/instances/{id}/exec", get(handle_exec))
         .route("/v1/secrets/sync", post(handle_secrets_sync))
         .route("/v1/cron/{name}/run", post(handle_cron_run))
+        .merge(crate::ui::router())
         .with_state(state)
 }
 
@@ -77,7 +79,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Result<(), StatusCode> {
+pub(crate) fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Result<(), StatusCode> {
     let Some(token) = expected else {
         return Ok(());
     };
@@ -118,23 +120,30 @@ async fn handle_logs(
     Query(q): Query<LogsQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     check_auth(&headers, &st.auth_token)?;
-    let instances = st
+    let inst = st
         .agent
         .store
-        .list_instances(None, false)
+        .get_instance(&instance_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let inst = instances
-        .into_iter()
-        .find(|i| i.id == instance_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    let Some(cid) = inst.container_id else {
-        return Ok(Body::from(inst.log_tail.unwrap_or_default()).into_response());
-    };
+    Ok(local_logs(&st, inst, q.tail, q.follow).await)
+}
 
-    match st.agent.runtime.stream_logs(&cid, q.tail, q.follow).await {
-        Ok(stream) => Ok(Body::from_stream(stream).into_response()),
-        Err(_) => Ok(Body::from(inst.log_tail.unwrap_or_default()).into_response()),
+/// Streams a container's logs from this node's runtime, falling back to the
+/// persisted log tail once the container is gone.
+pub(crate) async fn local_logs(
+    st: &AdminState,
+    inst: cluster_core::Instance,
+    tail: usize,
+    follow: bool,
+) -> axum::response::Response {
+    let Some(cid) = inst.container_id else {
+        return Body::from(inst.log_tail.unwrap_or_default()).into_response();
+    };
+    match st.agent.runtime.stream_logs(&cid, tail, follow).await {
+        Ok(stream) => Body::from_stream(stream).into_response(),
+        Err(_) => Body::from(inst.log_tail.unwrap_or_default()).into_response(),
     }
 }
 
