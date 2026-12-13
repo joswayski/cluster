@@ -9,6 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use chrono::Utc;
 use cluster_proxy::RouteMetrics;
+use cluster_runtime::stats;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
@@ -198,6 +199,7 @@ pub fn build_admin_router(state: AdminState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/v1/metrics", get(handle_metrics))
+        .route("/v1/stats", get(handle_stats))
         .route("/v1/instances/{id}/logs", get(handle_logs))
         .route("/v1/instances/{id}/exec", get(handle_exec))
         .route("/v1/secrets/sync", post(handle_secrets_sync))
@@ -504,6 +506,69 @@ async fn handle_metrics(
 ) -> Result<impl IntoResponse, StatusCode> {
     check_auth(Some(peer.ip()), &headers, &st.auth_token)?;
     Ok(axum::Json(st.metrics.snapshot()))
+}
+
+/// CPU and memory of this node and each live instance on it. CPU is measured over
+/// `STATS_SAMPLE`, so the request takes that long.
+async fn handle_stats(
+    State(st): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    const STATS_SAMPLE: std::time::Duration = std::time::Duration::from_millis(500);
+    check_auth(Some(peer.ip()), &headers, &st.auth_token)?;
+    let snap = crate::ui::current_snapshot(&st)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let instances: Vec<(&cluster_core::Instance, &str)> = snap
+        .instances
+        .iter()
+        .filter(|i| i.node_id == st.agent.config.node_id && i.status.is_live())
+        .filter_map(|i| Some((i, i.container_id.as_deref()?)))
+        .collect();
+    let proc_root = std::path::Path::new("/proc");
+    let runtime = &st.agent.runtime;
+    let sample = || async {
+        let at = std::time::Instant::now();
+        let host = stats::read_host_cpu(proc_root);
+        let containers = futures_util::future::join_all(
+            instances
+                .iter()
+                .map(|(_, cid)| runtime.container_stats(cid)),
+        )
+        .await;
+        (at, host, containers)
+    };
+    let (start, host_before, before) = sample().await;
+    tokio::time::sleep(STATS_SAMPLE).await;
+    let (end, host_after, after) = sample().await;
+    let elapsed_usec = end.duration_since(start).as_micros() as u64;
+
+    let instances: Vec<_> = instances
+        .iter()
+        .zip(before.iter().zip(&after))
+        .map(|((inst, cid), (before, after))| {
+            let cpu_percent = before
+                .zip(*after)
+                .map(|(b, a)| stats::cpu_percent(b.cpu_usage_usec, a.cpu_usage_usec, elapsed_usec));
+            json!({
+                "instance_id": inst.id,
+                "service": inst.service_name,
+                "container_id": cid,
+                "cpu_percent": cpu_percent,
+                "memory_bytes": after.map(|a| a.memory_bytes),
+                "memory_limit_bytes": after.and_then(|a| a.memory_limit_bytes),
+            })
+        })
+        .collect();
+    let memory = stats::read_host_memory(proc_root);
+    Ok(axum::Json(json!({
+        "node_id": st.agent.config.node_id,
+        "cpu_percent": host_before.zip(host_after).map(|(b, a)| b.percent_until(&a)),
+        "memory_used_bytes": memory.map(|(used, _)| used),
+        "memory_total_bytes": memory.map(|(_, total)| total),
+        "instances": instances,
+    })))
 }
 
 async fn handle_logs(

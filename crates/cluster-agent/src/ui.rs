@@ -122,7 +122,7 @@ fn json_response(body: Bytes) -> Response {
 
 /// Latest snapshot from this node's reconciler (in RAM, zero disk I/O), falling back
 /// to disk cache or Postgres only before the first reconcile tick completes.
-async fn current_snapshot(st: &AdminState) -> anyhow::Result<Arc<ClusterSnapshot>> {
+pub(crate) async fn current_snapshot(st: &AdminState) -> anyhow::Result<Arc<ClusterSnapshot>> {
     if let Some(snap) = st.agent.latest_snapshot() {
         return Ok(snap);
     }

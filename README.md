@@ -32,6 +32,7 @@ cluster init
 cluster join --node-id ec2-1a --vpc-ip 10.0.1.10 --az us-east-1a
 cluster status
 cluster nodes
+cluster top
 
 cluster apply cluster.example.toml --wait
 cluster deploy caper-api --image ... --wait

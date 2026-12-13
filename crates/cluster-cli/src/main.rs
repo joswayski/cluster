@@ -124,6 +124,13 @@ enum Commands {
     /// List all registered nodes and their heartbeats
     Nodes,
 
+    /// Live CPU and memory of every node and the instances running on it
+    Top {
+        /// Only show this node
+        #[arg(long)]
+        node: Option<String>,
+    },
+
     /// Apply a declarative cluster.toml manifest in depends_on order
     Apply {
         file: PathBuf,
@@ -607,6 +614,90 @@ async fn dispatch_db_command(
                     n.tailscale_ip.as_deref().unwrap_or("-"),
                     count,
                     age
+                );
+            }
+        }
+        Commands::Top { node } => {
+            let nodes: Vec<_> = store
+                .list_nodes()
+                .await?
+                .into_iter()
+                .filter(|n| matches!(n.status, NodeStatus::Ready | NodeStatus::Draining))
+                .filter(|n| node.as_deref().is_none_or(|id| n.id == id))
+                .collect();
+            if nodes.is_empty() {
+                return Err(match node {
+                    Some(id) => anyhow!("no ready or draining node '{id}'"),
+                    None => anyhow!("no ready or draining nodes"),
+                });
+            }
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()?;
+            let results = futures_util::future::join_all(nodes.iter().map(|n| {
+                let mut req = client.get(format!("{}/v1/stats", admin_base_url(n)));
+                if let Some(tok) = admin_token {
+                    req = req.bearer_auth(tok);
+                }
+                async move {
+                    let resp = admin_response(req.send().await?, admin_token).await?;
+                    anyhow::Ok(resp.json::<serde_json::Value>().await?)
+                }
+            }))
+            .await;
+
+            let pct = |v: &serde_json::Value| {
+                v.as_f64()
+                    .map(|p| format!("{p:.1}%"))
+                    .unwrap_or_else(|| "-".into())
+            };
+            let mem =
+                |v: &serde_json::Value| v.as_u64().map(fmt_bytes).unwrap_or_else(|| "-".into());
+            println!("{:<24} {:>7} {:>21} INSTANCES", "NODE", "CPU", "MEMORY");
+            let mut rows = Vec::new();
+            for (n, result) in nodes.iter().zip(results) {
+                let stats = match result {
+                    Ok(stats) => stats,
+                    Err(err) => {
+                        println!("{:<24} did not answer: {err:#}", n.id);
+                        continue;
+                    }
+                };
+                let instances = stats["instances"].as_array().cloned().unwrap_or_default();
+                println!(
+                    "{:<24} {:>7} {:>21} {}",
+                    n.id,
+                    pct(&stats["cpu_percent"]),
+                    format!(
+                        "{} / {}",
+                        mem(&stats["memory_used_bytes"]),
+                        mem(&stats["memory_total_bytes"])
+                    ),
+                    instances.len()
+                );
+                rows.extend(instances.into_iter().map(|i| (n.id.clone(), i)));
+            }
+            rows.sort_by(|(_, a), (_, b)| {
+                let cpu = |i: &serde_json::Value| i["cpu_percent"].as_f64().unwrap_or(-1.0);
+                cpu(b).total_cmp(&cpu(a))
+            });
+            if rows.is_empty() {
+                return Ok(());
+            }
+            println!(
+                "\n{:<24} {:<22} {:<9} {:>7} {:>10} {:>10}",
+                "NODE", "SERVICE", "INSTANCE", "CPU%", "MEM", "LIMIT"
+            );
+            for (node_id, i) in rows {
+                let id = i["instance_id"].as_str().unwrap_or("-");
+                println!(
+                    "{:<24} {:<22} {:<9} {:>7} {:>10} {:>10}",
+                    node_id,
+                    i["service"].as_str().unwrap_or("-"),
+                    &id[..8.min(id.len())],
+                    pct(&i["cpu_percent"]),
+                    mem(&i["memory_bytes"]),
+                    mem(&i["memory_limit_bytes"])
                 );
             }
         }
@@ -1478,6 +1569,17 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target"#
     );
+}
+
+/// Bytes as MiB below 1 GiB, GiB above.
+fn fmt_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= 1024.0 * MIB {
+        format!("{:.1} GiB", b / (1024.0 * MIB))
+    } else {
+        format!("{:.0} MiB", b / MIB)
+    }
 }
 
 fn indent(s: &str, prefix: &str) -> String {

@@ -1,6 +1,7 @@
 pub mod bollard_impl;
 pub mod memory;
 pub mod oci;
+pub mod stats;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -92,8 +93,14 @@ pub trait ContainerRuntime: Send + Sync {
     async fn sync_hosts(&self, _extra_hosts: &[String]) -> anyhow::Result<()> {
         Ok(())
     }
+    /// Current CPU and memory use of a running container, or `None` when this runtime
+    /// can't read it.
+    async fn container_stats(&self, _container_id: &str) -> Option<ContainerStats> {
+        None
+    }
 }
 
 pub use bollard_impl::BollardRuntime;
 pub use memory::MemoryRuntime;
 pub use oci::OciRuntime;
+pub use stats::ContainerStats;

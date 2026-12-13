@@ -1,5 +1,6 @@
 use crate::{
-    ContainerInspect, ContainerRuntime, ContainerSpec, ExecStreams, LogStream, StartedContainer,
+    ContainerInspect, ContainerRuntime, ContainerSpec, ContainerStats, ExecStreams, LogStream,
+    StartedContainer,
 };
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
@@ -8,7 +9,7 @@ use bollard::Docker;
 use bollard::auth::DockerCredentials;
 use bollard::container::{
     Config, CreateContainerOptions, LogOutput, LogsOptions, RemoveContainerOptions,
-    StartContainerOptions, StopContainerOptions,
+    StartContainerOptions, StatsOptions, StopContainerOptions,
 };
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::image::{CreateImageOptions, ListImagesOptions, RemoveImageOptions};
@@ -226,6 +227,25 @@ impl ContainerRuntime for BollardRuntime {
             oom_killed: state.oom_killed.unwrap_or(false),
             exit_code: state.exit_code.map(|c| c as i32),
             host_port,
+        })
+    }
+
+    async fn container_stats(&self, container_id: &str) -> Option<ContainerStats> {
+        let options = StatsOptions {
+            stream: false,
+            one_shot: true,
+        };
+        let stats = self
+            .client
+            .stats(container_id, Some(options))
+            .next()
+            .await?
+            .ok()?;
+        Some(ContainerStats {
+            // Docker reports CPU time in nanoseconds.
+            cpu_usage_usec: stats.cpu_stats.cpu_usage.total_usage / 1000,
+            memory_bytes: stats.memory_stats.usage?,
+            memory_limit_bytes: stats.memory_stats.limit,
         })
     }
 

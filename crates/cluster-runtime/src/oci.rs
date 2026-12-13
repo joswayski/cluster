@@ -1,5 +1,6 @@
 use crate::{
-    ContainerInspect, ContainerRuntime, ContainerSpec, ExecStreams, LogStream, StartedContainer,
+    ContainerInspect, ContainerRuntime, ContainerSpec, ContainerStats, ExecStreams, LogStream,
+    StartedContainer,
 };
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
@@ -1447,6 +1448,14 @@ impl ContainerRuntime for OciRuntime {
             exit_code,
             host_port,
         })
+    }
+
+    async fn container_stats(&self, container_id: &str) -> Option<ContainerStats> {
+        let meta: ContainerMeta = serde_json::from_str(
+            &fs::read_to_string(self.container_dir(container_id).join("meta.json")).ok()?,
+        )
+        .ok()?;
+        crate::stats::read_cgroup_stats(Path::new("/sys/fs/cgroup"), &meta.cgroup_path)
     }
 
     async fn stop_and_remove(&self, container_id: &str, grace_seconds: i64) -> anyhow::Result<()> {
