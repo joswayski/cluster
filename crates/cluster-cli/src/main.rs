@@ -422,6 +422,65 @@ async fn async_main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `node` is this machine: one of its addresses can be bound locally.
+fn is_local_node(node: &cluster_core::Node) -> bool {
+    std::iter::once(node.vpc_ip.as_str())
+        .chain(node.tailscale_ip.as_deref())
+        .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
+        .any(|ip| !ip.is_unspecified() && std::net::UdpSocket::bind((ip, 0)).is_ok())
+}
+
+/// Host for `node`'s admin API. The node running this CLI is reached over loopback, which
+/// works with `--admin-bind 127.0.0.1:…` and needs no `CLUSTER_ADMIN_TOKEN`.
+fn admin_host(node: &cluster_core::Node) -> String {
+    if is_local_node(node) {
+        "127.0.0.1".to_string()
+    } else {
+        node.tailscale_ip
+            .clone()
+            .unwrap_or_else(|| node.vpc_ip.clone())
+    }
+}
+
+fn admin_base_url(node: &cluster_core::Node) -> String {
+    format!("http://{}:{}", admin_host(node), node.admin_port)
+}
+
+/// Picks the node for an admin action any node can serve: this machine when it is a ready
+/// node, then `preferred`, then any ready node.
+fn pick_action_node<'a>(
+    nodes: &'a [cluster_core::Node],
+    preferred: Option<&str>,
+) -> Option<&'a cluster_core::Node> {
+    let ready = || nodes.iter().filter(|n| n.status == NodeStatus::Ready);
+    ready()
+        .find(|n| is_local_node(n))
+        .or_else(|| ready().find(|n| preferred == Some(n.id.as_str())))
+        .or_else(|| ready().next())
+}
+
+/// Turns a non-success admin API response into an error that says how to fix auth.
+async fn admin_response(
+    resp: reqwest::Response,
+    admin_token: Option<&str>,
+) -> anyhow::Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let url = resp.url().clone();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(match admin_token {
+            None => anyhow!(
+                "{url} requires CLUSTER_ADMIN_TOKEN (without it, a node only accepts admin calls from itself)"
+            ),
+            Some(_) => anyhow!("{url} rejected CLUSTER_ADMIN_TOKEN"),
+        });
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(anyhow!("{url} returned {status}: {}", body.trim()))
+}
+
 fn require_db_url(url: Option<String>) -> anyhow::Result<String> {
     url.ok_or_else(|| anyhow!("DATABASE_URL (or --database-url) is required"))
 }
@@ -706,7 +765,7 @@ async fn dispatch_db_command(
                 resolve_target_instance(store, &service, instance.as_deref(), false).await?;
             let url = format!(
                 "{}/v1/instances/{}/logs?tail={}&follow={}",
-                node.admin_base_url(),
+                admin_base_url(&node),
                 inst.id,
                 tail,
                 follow
@@ -716,8 +775,12 @@ async fn dispatch_db_command(
             if let Some(tok) = admin_token {
                 req = req.bearer_auth(tok);
             }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
+            let resp = match req.send().await {
+                Ok(resp) => admin_response(resp, admin_token).await,
+                Err(err) => Err(err.into()),
+            };
+            match resp {
+                Ok(resp) => {
                     let mut stream = resp.bytes_stream();
                     let mut stdout = tokio::io::stdout();
                     while let Some(chunk) = stream.next().await {
@@ -726,14 +789,13 @@ async fn dispatch_db_command(
                         stdout.flush().await?;
                     }
                 }
-                _ => {
+                Err(err) => {
                     if let Some(saved) = inst.log_tail {
                         print!("{saved}");
                     } else {
-                        return Err(anyhow!(
-                            "could not stream logs from {} and no saved log_tail exists",
-                            node.admin_base_url()
-                        ));
+                        return Err(
+                            err.context("could not stream logs and no saved log_tail exists")
+                        );
                     }
                 }
             }
@@ -745,7 +807,7 @@ async fn dispatch_db_command(
         } => {
             let (inst, node) =
                 resolve_target_instance(store, &service, instance.as_deref(), true).await?;
-            let host = node.tailscale_ip.as_deref().unwrap_or(&node.vpc_ip);
+            let host = admin_host(&node);
             let cmd_json = serde_json::to_string(&cmd)?;
             let encoded = urlencoding_minimal(&cmd_json);
             let ws_url = format!(
@@ -760,7 +822,15 @@ async fn dispatch_db_command(
             let (ws, _) = tokio_tungstenite::connect_async(req)
                 .await
                 .with_context(|| {
-                    format!("connecting exec websocket to {host}:{}", node.admin_port)
+                    let hint = if admin_token.is_none() && host != "127.0.0.1" {
+                        " (remote exec requires CLUSTER_ADMIN_TOKEN)"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "connecting exec websocket to {host}:{}{hint}",
+                        node.admin_port
+                    )
                 })?;
             let (mut ws_tx, mut ws_rx) = ws.split();
 
@@ -934,12 +1004,9 @@ async fn dispatch_db_command(
             SecretsAction::Sync { service } => {
                 let nodes = store.list_nodes().await?;
                 let leader_id = store.lease_holder("leader").await?;
-                let target = nodes
-                    .iter()
-                    .find(|n| leader_id.as_deref() == Some(n.id.as_str()))
-                    .or_else(|| nodes.iter().find(|n| n.status == NodeStatus::Ready))
+                let target = pick_action_node(&nodes, leader_id.as_deref())
                     .ok_or_else(|| anyhow!("no ready node available to sync secrets"))?;
-                let mut url = format!("{}/v1/secrets/sync", target.admin_base_url());
+                let mut url = format!("{}/v1/secrets/sync", admin_base_url(target));
                 if let Some(s) = &service {
                     url.push_str(&format!("?service={s}"));
                 }
@@ -948,7 +1015,7 @@ async fn dispatch_db_command(
                 if let Some(tok) = admin_token {
                     req = req.bearer_auth(tok);
                 }
-                let resp = req.send().await?.error_for_status()?;
+                let resp = admin_response(req.send().await?, admin_token).await?;
                 let body: serde_json::Value = resp.json().await?;
                 println!("Secrets sync result: {body}");
             }
@@ -976,17 +1043,15 @@ async fn dispatch_db_command(
             }
             CronAction::Run { name } => {
                 let nodes = store.list_nodes().await?;
-                let target = nodes
-                    .iter()
-                    .find(|n| n.status == NodeStatus::Ready)
+                let target = pick_action_node(&nodes, None)
                     .ok_or_else(|| anyhow!("no ready node available"))?;
-                let url = format!("{}/v1/cron/{name}/run", target.admin_base_url());
+                let url = format!("{}/v1/cron/{name}/run", admin_base_url(target));
                 let client = reqwest::Client::new();
                 let mut req = client.post(&url);
                 if let Some(tok) = admin_token {
                     req = req.bearer_auth(tok);
                 }
-                let resp = req.send().await?.error_for_status()?;
+                let resp = admin_response(req.send().await?, admin_token).await?;
                 println!("{}", resp.text().await?);
             }
             CronAction::Suspend { name } => {

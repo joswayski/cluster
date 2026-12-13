@@ -422,13 +422,16 @@ async fn handle_secrets_sync(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<SyncSecretsQuery>,
-) -> Result<impl IntoResponse, StatusCode> {
-    check_action_auth(peer.ip(), &headers, &st)?;
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    check_action_auth(peer.ip(), &headers, &st).map_err(|s| (s, String::new()))?;
     let updated = st
         .agent
         .sync_secrets_once(q.service.as_deref())
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|err| {
+            tracing::error!(error = format!("{err:#}"), "secrets sync failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"))
+        })?;
     Ok(axum::Json(json!({ "updated_services": updated })))
 }
 
@@ -443,7 +446,11 @@ async fn handle_cron_run(
         .cron
         .run_now(&name)
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+        .map_err(|err| {
+            tracing::error!(cron_job = %name, error = format!("{err:#}"), "manual cron run failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok(axum::Json(json!({ "started": started, "cron_job": name })))
 }
 

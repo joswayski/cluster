@@ -60,13 +60,13 @@ impl CronRunner {
     }
 
     /// Triggers a CronJob immediately (used by `cluster cron run <job>`).
-    pub async fn run_now(&self, job_name: &str) -> anyhow::Result<bool> {
-        let job = self
-            .store
-            .get_cron_job(job_name)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("cron job '{job_name}' not found"))?;
-        self.try_launch_job(&job, Utc::now(), false).await
+    /// Starts `job_name` now. Returns `None` when no such job exists, otherwise whether a
+    /// run started (`false` when its concurrency policy skipped it).
+    pub async fn run_now(&self, job_name: &str) -> anyhow::Result<Option<bool>> {
+        let Some(job) = self.store.get_cron_job(job_name).await? else {
+            return Ok(None);
+        };
+        self.try_launch_job(&job, Utc::now(), false).await.map(Some)
     }
 
     /// Cleans up after an agent restart: cron containers run under a `runc run` child of
