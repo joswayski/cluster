@@ -1515,6 +1515,10 @@ impl ContainerRuntime for OciRuntime {
         Some(BRIDGE_GW)
     }
 
+    async fn ensure_network_ready(&self) -> anyhow::Result<()> {
+        self.ensure_bridge().await
+    }
+
     async fn sync_hosts(&self, extra_hosts: &[String]) -> anyhow::Result<()> {
         let containers_dir = self.root_dir.join("containers");
         let Ok(entries) = fs::read_dir(&containers_dir) else {

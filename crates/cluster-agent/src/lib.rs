@@ -66,9 +66,24 @@ pub async fn run_daemon(
         secrets,
     ));
 
+    // 0. Ensure host container networking (e.g. `cluster0` bridge with `10.88.0.1`) exists
+    //    before Pingora binds the internal service-discovery listener.
+    if let Err(err) = agent.runtime.ensure_network_ready().await {
+        warn!(error = %err, "failed to prepare container network before proxy startup");
+    }
+
     // 1. Spawn Pingora proxy on its own OS thread (Pingora manages its own runtime).
     if !opts.proxy_binds.is_empty() {
-        let binds = opts.proxy_binds.clone();
+        let mut binds = opts.proxy_binds.clone();
+        if let Some(gw) = agent.runtime.internal_proxy_ip() {
+            let internal_bind = format!("{gw}:8080");
+            let has_wildcard = binds
+                .iter()
+                .any(|b| b == "0.0.0.0:8080" || b == "[::]:8080");
+            if !has_wildcard && !binds.iter().any(|b| b == &internal_bind) {
+                binds.push(internal_bind);
+            }
+        }
         let node_id = opts.agent_config.node_id.clone();
         let table = routing_table.clone();
         let proxy_metrics = metrics.clone();

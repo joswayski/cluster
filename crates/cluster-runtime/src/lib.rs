@@ -82,6 +82,11 @@ pub trait ContainerRuntime: Send + Sync {
     fn internal_proxy_ip(&self) -> Option<&str> {
         None
     }
+    /// Prepares host networking (such as the `cluster0` bridge) before Pingora binds
+    /// the internal gateway listener on `internal_proxy_ip()`.
+    async fn ensure_network_ready(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Updates `/etc/hosts` inside already-running containers in-place when services change,
     /// so new services resolve immediately with zero container restarts.
     async fn sync_hosts(&self, _extra_hosts: &[String]) -> anyhow::Result<()> {
