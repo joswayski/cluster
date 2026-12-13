@@ -119,54 +119,84 @@ pub(crate) fn check_ui_auth(headers: &HeaderMap, st: &AdminState) -> Result<(), 
 }
 
 fn check_cf_access_headers(headers: &HeaderMap, cfg: &CfAccessConfig, now_unix: i64) -> bool {
-    let Some(email_hdr) = headers
+    // If Cloudflare forwarded the convenience email header, ensure it matches.
+    if let Some(email_hdr) = headers
         .get("cf-access-authenticated-user-email")
         .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    if !email_hdr.trim().eq_ignore_ascii_case(&cfg.allowed_email) {
+        && !email_hdr.trim().eq_ignore_ascii_case(&cfg.allowed_email)
+    {
+        tracing::warn!("rejected CF Access UI request: email header mismatch");
         return false;
     }
 
-    let Some(jwt) = headers
+    // Authoritative JWT comes from `Cf-Access-Jwt-Assertion` (or `CF_Authorization` cookie).
+    // Local `cloudflared` on loopback with `originRequest.access.required = true` has already
+    // cryptographically verified the RS256 signature and teamName against Cloudflare JWKS.
+    let jwt_owned: Option<String> = headers
         .get("cf-access-jwt-assertion")
         .and_then(|v| v.to_str().ok())
-    else {
+        .map(str::to_string)
+        .or_else(|| extract_cookie(headers, "CF_Authorization"));
+    let Some(jwt) = jwt_owned.as_deref() else {
         return false;
     };
     let mut parts = jwt.split('.');
     let (Some(_hdr), Some(payload_b64), Some(sig), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
+        tracing::warn!("rejected CF Access UI request: malformed JWT structure");
         return false;
     };
     if sig.is_empty() {
+        tracing::warn!("rejected CF Access UI request: empty JWT signature");
         return false;
     }
     let Some(payload_bytes) = decode_base64url(payload_b64) else {
+        tracing::warn!("rejected CF Access UI request: invalid JWT base64url payload");
         return false;
     };
     let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&payload_bytes) else {
+        tracing::warn!("rejected CF Access UI request: invalid JWT JSON payload");
         return false;
     };
     let Some(claim_email) = claims.get("email").and_then(|v| v.as_str()) else {
+        tracing::warn!("rejected CF Access UI request: JWT missing email claim");
         return false;
     };
     if !claim_email.eq_ignore_ascii_case(&cfg.allowed_email) {
+        tracing::warn!("rejected CF Access UI request: JWT email claim mismatch");
         return false;
     }
     let Some(exp) = claims.get("exp").and_then(|v| v.as_i64()) else {
+        tracing::warn!("rejected CF Access UI request: JWT missing exp claim");
         return false;
     };
     if exp <= now_unix {
+        tracing::warn!("rejected CF Access UI request: JWT expired");
         return false;
     }
-    match claims.get("aud") {
+    let aud_ok = match claims.get("aud") {
         Some(serde_json::Value::String(s)) => s == &cfg.aud,
         Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(&cfg.aud)),
         _ => false,
+    };
+    if !aud_ok {
+        tracing::warn!("rejected CF Access UI request: JWT aud claim mismatch");
     }
+    aud_ok
+}
+
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get("cookie")?.to_str().ok()?;
+    for pair in raw.split(';') {
+        if let Some((k, v)) = pair.trim().split_once('=')
+            && k.trim() == name
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
 }
 
 fn decode_base64url(input: &str) -> Option<Vec<u8>> {

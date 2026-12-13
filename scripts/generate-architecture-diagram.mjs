@@ -440,7 +440,7 @@ const header = 48;
 const [minX, minY, maxX, maxY] = all;
 const width = Math.ceil(maxX - minX + pad * 2);
 const height = Math.ceil(maxY - minY + pad * 2 + header);
-const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="cluster architecture: GitHub Actions builds ARM64 images into Amazon ECR and deploys via cluster.toml; 1 to N identical Rust cluster nodes running Pingora and socket-activated Podman reconcile state from PlanetScale Postgres every second without etcd or Raft quorum. Visitors arrive through Cloudflare Tunnel into Pingora, you manage logs and exec over Tailscale, and nodes pull images from ECR, sync AWS Secrets Manager directly, and issue per-app AWS STS credentials.">
+const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="cluster architecture: GitHub Actions builds ARM64 images into Amazon ECR and deploys via cluster.toml; 1 to N identical Rust cluster nodes running Pingora and daemonless runc reconcile state from PlanetScale Postgres without etcd or Raft quorum. Visitors arrive through Cloudflare Tunnel into Pingora, internal services resolve via cluster.internal and live /etc/hosts, the built-in Admin UI sits behind Cloudflare Access, and nodes pull images from ECR, sync AWS Secrets Manager directly, and issue per-app AWS STS credentials.">
 <style>${font}
 text{font-family:Figtree,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
 .halo{paint-order:stroke;stroke:#0C0D0F;stroke-width:4px;stroke-linejoin:round}
