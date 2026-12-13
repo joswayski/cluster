@@ -15,6 +15,15 @@ pub struct Store {
     pool: PgPool,
 }
 
+/// Nodes whose heartbeats stopped, from `Store::mark_stale_nodes_offline`.
+#[derive(Debug, Clone, Default)]
+pub struct StaleNodes {
+    /// `ready` nodes this call just marked `offline`.
+    pub newly_offline: Vec<String>,
+    /// `draining` nodes that went silent while still owning live instances.
+    pub lost_while_draining: Vec<String>,
+}
+
 impl Store {
     pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
         Self::connect_with_schema(database_url, None).await
@@ -223,6 +232,27 @@ impl Store {
         Ok(rev)
     }
 
+    /// Closes any deployment still in flight for `service_name` before a newer one
+    /// replaces it, so the old row never sits in `in_progress` forever.
+    async fn supersede_active_deployments(
+        tx: &mut Transaction<'_, Postgres>,
+        service_name: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE deployments
+            SET status = 'failed',
+                failure_reason = COALESCE(failure_reason, 'superseded by a newer deployment'),
+                finished_at = now()
+            WHERE service_name = $1 AND status IN ('in_progress', 'awaiting_cutover')
+            "#,
+        )
+        .bind(service_name)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
     /// Atomically acquires or renews a short-lived lease row (e.g. `leader`).
     /// Uses Postgres' own `now()` clock so node clock skew can never cause split-brain.
     /// Works identically with 1, 2, or N nodes without Raft quorum.
@@ -261,6 +291,17 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         Ok(holder)
+    }
+
+    /// Gives up a lease this node holds (e.g. on clean shutdown) so a peer can take
+    /// over on its next tick instead of waiting for the TTL to expire.
+    pub async fn release_lease(&self, lease_name: &str, node_id: &str) -> anyhow::Result<bool> {
+        let res = sqlx::query("DELETE FROM leases WHERE name = $1 AND holder_node_id = $2")
+            .bind(lease_name)
+            .bind(node_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     // ---- Nodes ----
@@ -334,24 +375,44 @@ impl Store {
         Ok(())
     }
 
+    /// Marks `ready` nodes that missed heartbeats as `offline` and returns them, plus
+    /// any `draining` node that stopped heartbeating while it still has live instances
+    /// (it keeps its `draining` status, but its instances must be replaced elsewhere).
     pub async fn mark_stale_nodes_offline(
         &self,
         stale_after: Duration,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<StaleNodes> {
         let stale_ms = stale_after.num_milliseconds().max(1);
+        let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "UPDATE nodes SET status = 'offline' WHERE status = 'ready' AND last_heartbeat_at < now() - ($1::bigint * interval '1 millisecond') RETURNING id",
         )
         .bind(stale_ms)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        let ids: Vec<String> = rows.into_iter().map(|r| r.get("id")).collect();
-        if !ids.is_empty() {
-            let mut tx = self.pool.begin().await?;
+        let newly_offline: Vec<String> = rows.into_iter().map(|r| r.get("id")).collect();
+        if !newly_offline.is_empty() {
             Self::bump_revision(&mut tx).await?;
-            tx.commit().await?;
         }
-        Ok(ids)
+        let lost_while_draining: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT n.id FROM nodes n
+            WHERE n.status = 'draining'
+              AND n.last_heartbeat_at < now() - ($1::bigint * interval '1 millisecond')
+              AND EXISTS (
+                  SELECT 1 FROM instances i
+                  WHERE i.node_id = n.id AND i.status IN ('starting', 'healthy', 'draining')
+              )
+            "#,
+        )
+        .bind(stale_ms)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(StaleNodes {
+            newly_offline,
+            lost_while_draining,
+        })
     }
 
     pub async fn set_node_status(&self, id: &str, status: NodeStatus) -> anyhow::Result<bool> {
@@ -418,8 +479,10 @@ impl Store {
         spec: &ServiceManifest,
     ) -> anyhow::Result<(Service, bool)> {
         let mut tx = self.pool.begin().await?;
+        // Lock the row so concurrent applies/deploys/secret syncs serialize instead of
+        // computing the next generation from the same stale read.
         let existing = sqlx::query(
-            "SELECT image, secrets_digest, config_hash, desired_generation, active_slot FROM services WHERE name = $1",
+            "SELECT image, secrets_digest, config_hash, desired_generation, active_slot FROM services WHERE name = $1 FOR UPDATE",
         )
         .bind(name)
         .fetch_optional(&mut *tx)
@@ -564,6 +627,7 @@ impl Store {
                     }
                 }
             };
+            Self::supersede_active_deployments(&mut tx, name).await?;
             sqlx::query(
                 r#"
                 INSERT INTO deployments (service_name, from_image, to_image, strategy, target_slot, generation, status)
@@ -656,6 +720,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
 
+        Self::supersede_active_deployments(&mut tx, name).await?;
         let dep_row = sqlx::query(
             r#"
             INSERT INTO deployments (service_name, from_image, to_image, strategy, target_slot, generation, status)
@@ -870,6 +935,27 @@ impl Store {
         .execute(&mut *tx)
         .await?;
 
+        // Instances still running the exact configuration we are rolling back to (the
+        // untouched old replicas of a half-finished rolling deploy, or the active slot of a
+        // blue-green deploy) already satisfy the new generation: adopt them instead of
+        // restarting every replica of a service that is already serving the old image.
+        sqlx::query(
+            r#"
+            UPDATE instances
+            SET generation = $2, updated_at = now()
+            WHERE service_name = $1
+              AND config_hash = $3
+              AND slot = $4
+              AND status IN ('starting', 'healthy')
+            "#,
+        )
+        .bind(name)
+        .bind(next_gen)
+        .bind(&new_hash)
+        .bind(svc.active_slot.as_str())
+        .execute(&mut *tx)
+        .await?;
+
         sqlx::query(
             r#"
             UPDATE deployments
@@ -898,7 +984,7 @@ impl Store {
         green_weight: i16,
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE routes SET blue_weight = $2, green_weight = $3 WHERE service_name = $1",
         )
         .bind(service_name)
@@ -906,6 +992,11 @@ impl Store {
         .bind(green_weight)
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() == 0 {
+            return Err(anyhow!(
+                "service '{service_name}' has no routes to split; add routes in the manifest first"
+            ));
+        }
         Self::bump_revision(&mut tx).await?;
         tx.commit().await?;
         Ok(())
@@ -948,16 +1039,20 @@ impl Store {
         Ok(())
     }
 
+    /// Records a `starting` instance's container and moves it to `status` (`starting` or
+    /// `healthy`). Only applies while the instance is still `starting`, so a node acting on
+    /// a stale snapshot can never resurrect an instance the leader already started draining
+    /// or marked failed. Returns whether the row changed.
     pub async fn update_instance_running(
         &self,
         id: &str,
         container_id: &str,
         host_port: Option<i32>,
         status: InstanceStatus,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "UPDATE instances SET container_id = $2, host_port = COALESCE($3, host_port), status = $4, updated_at = now() WHERE id = $1",
+        let res = sqlx::query(
+            "UPDATE instances SET container_id = $2, host_port = COALESCE($3, host_port), status = $4, updated_at = now() WHERE id = $1 AND status = 'starting'",
         )
         .bind(id)
         .bind(container_id)
@@ -965,24 +1060,31 @@ impl Store {
         .bind(status.as_str())
         .execute(&mut *tx)
         .await?;
-        Self::bump_revision(&mut tx).await?;
+        let changed = res.rows_affected() > 0;
+        if changed {
+            Self::bump_revision(&mut tx).await?;
+        }
         tx.commit().await?;
-        Ok(())
+        Ok(changed)
     }
 
     pub async fn start_instance_drain(&self, id: &str) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE instances SET status = 'draining', drain_started_at = COALESCE(drain_started_at, now()), updated_at = now() WHERE id = $1 AND status IN ('starting', 'healthy')",
         )
         .bind(id)
         .execute(&mut *tx)
         .await?;
-        Self::bump_revision(&mut tx).await?;
+        if res.rows_affected() > 0 {
+            Self::bump_revision(&mut tx).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
 
+    /// Moves a live instance to its final `stopped`/`failed` state. Ended instances are
+    /// left untouched so their first recorded exit reason and log tail survive.
     pub async fn finish_instance(
         &self,
         id: &str,
@@ -992,7 +1094,7 @@ impl Store {
         log_tail: Option<&str>,
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE instances
             SET status = $2,
@@ -1000,7 +1102,7 @@ impl Store {
                 exit_code = $4,
                 log_tail = $5,
                 updated_at = now()
-            WHERE id = $1
+            WHERE id = $1 AND status IN ('starting', 'healthy', 'draining')
             "#,
         )
         .bind(id)
@@ -1010,7 +1112,9 @@ impl Store {
         .bind(log_tail)
         .execute(&mut *tx)
         .await?;
-        Self::bump_revision(&mut tx).await?;
+        if res.rows_affected() > 0 {
+            Self::bump_revision(&mut tx).await?;
+        }
         tx.commit().await?;
         Ok(())
     }

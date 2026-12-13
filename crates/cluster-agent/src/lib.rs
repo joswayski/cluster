@@ -214,12 +214,14 @@ pub async fn run_daemon(
         tokio::select! {
             _ = interval.tick() => {}
             _ = tokio::signal::ctrl_c() => {
-                info!("received SIGINT, closing Postgres pool and exiting");
+                info!("received SIGINT, releasing leader lease and closing Postgres pool");
+                let _ = store.release_lease("leader", &opts.agent_config.node_id).await;
                 store.pool().close().await;
                 return Ok(());
             }
             _ = sigterm.recv() => {
-                info!("received SIGTERM, closing Postgres pool and exiting");
+                info!("received SIGTERM, releasing leader lease and closing Postgres pool");
+                let _ = store.release_lease("leader", &opts.agent_config.node_id).await;
                 store.pool().close().await;
                 return Ok(());
             }
@@ -228,7 +230,8 @@ pub async fn run_daemon(
         tokio::select! {
             _ = interval.tick() => {}
             _ = tokio::signal::ctrl_c() => {
-                info!("received SIGINT, closing Postgres pool and exiting");
+                info!("received SIGINT, releasing leader lease and closing Postgres pool");
+                let _ = store.release_lease("leader", &opts.agent_config.node_id).await;
                 store.pool().close().await;
                 return Ok(());
             }

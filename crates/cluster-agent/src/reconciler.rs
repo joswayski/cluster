@@ -272,7 +272,15 @@ impl Agent {
             if svc.secret_refs.is_empty() {
                 continue;
             }
-            let digest = self.secrets.compute_digest(&svc.secret_refs).await?;
+            // One unreadable secret must not block rotation for every other service.
+            let digest = match self.secrets.compute_digest(&svc.secret_refs).await {
+                Ok(d) => d,
+                Err(err) if only_service.is_none() => {
+                    warn!(service = %svc.name, error = %err, "skipping secrets check for service");
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if self
                 .store
                 .update_service_secrets_digest(&svc.name, &digest)
@@ -327,15 +335,19 @@ impl Agent {
             }
             due
         };
-        let offline = if check_stale {
+        let stale = if check_stale {
             self.store
                 .mark_stale_nodes_offline(Duration::seconds(20))
                 .await?
         } else {
-            Vec::new()
+            Default::default()
         };
+        let offline = stale.newly_offline;
         if !offline.is_empty() {
             mutated = true;
+        }
+        for node_id in &stale.lost_while_draining {
+            warn!(node = %node_id, "draining node stopped heartbeating; replacing its instances");
         }
         for node_id in &offline {
             warn!(node = %node_id, "marked stale node offline");
@@ -366,10 +378,12 @@ impl Agent {
             node_status.insert(node_id.as_str(), NodeStatus::Offline);
         }
 
-        // Mark instances on offline nodes as failed so replacements schedule immediately.
+        // Mark instances on offline nodes (or silent draining nodes) as failed so
+        // replacements schedule immediately.
         for inst in &snapshot.instances {
             if inst.status.is_live()
-                && node_status.get(inst.node_id.as_str()) == Some(&NodeStatus::Offline)
+                && (node_status.get(inst.node_id.as_str()) == Some(&NodeStatus::Offline)
+                    || stale.lost_while_draining.contains(&inst.node_id))
             {
                 self.store
                     .finish_instance(
@@ -870,17 +884,38 @@ impl Agent {
 
                 match self.runtime.start_container(&spec).await {
                     Ok(started) => {
-                        self.store
+                        let recorded = match self
+                            .store
                             .update_instance_running(
                                 &inst.id,
                                 &started.container_id,
                                 started.host_port,
                                 InstanceStatus::Starting,
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(recorded) => recorded,
+                            Err(err) => {
+                                // Without a recorded container_id the next tick would start a
+                                // second container, so don't leave this one running.
+                                let _ =
+                                    self.runtime.stop_and_remove(&started.container_id, 1).await;
+                                self.cleanup_instance_local_state(&inst.id);
+                                return Err(err);
+                            }
+                        };
+                        if !recorded {
+                            // The leader drained or failed this instance while we were pulling
+                            // and starting it; nothing will ever route to or stop this container.
+                            info!(service = %svc.name, instance = %inst.id, "instance ended while starting; removing its container");
+                            let _ = self.runtime.stop_and_remove(&started.container_id, 1).await;
+                            self.cleanup_instance_local_state(&inst.id);
+                            return Ok(None);
+                        }
                         (started.container_id, started.host_port)
                     }
                     Err(err) => {
+                        self.cleanup_instance_local_state(&inst.id);
                         self.store
                             .finish_instance(
                                 &inst.id,
@@ -906,9 +941,7 @@ impl Agent {
             };
             let tail = self.runtime.tail_logs(&container_id, 50).await.ok();
             let _ = self.runtime.stop_and_remove(&container_id, 1).await;
-            self.revoke_iam_token(&inst.id);
-            let scratch = format!("{}/{}", self.config.scratch_root, inst.id);
-            let _ = std::fs::remove_dir_all(&scratch);
+            self.cleanup_instance_local_state(&inst.id);
             self.store
                 .finish_instance(
                     &inst.id,
@@ -951,15 +984,17 @@ impl Agent {
             _ => true,
         };
 
-        if healthy {
-            self.store
+        if healthy
+            && self
+                .store
                 .update_instance_running(
                     &inst.id,
                     &container_id,
                     host_port,
                     InstanceStatus::Healthy,
                 )
-                .await?;
+                .await?
+        {
             info!(service = %svc.name, instance = %inst.id, port = ?host_port, "instance marked healthy");
         }
         Ok(Some(container_id))
@@ -982,9 +1017,7 @@ impl Agent {
             };
             let tail = self.runtime.tail_logs(cid, 50).await.ok();
             let _ = self.runtime.stop_and_remove(cid, 1).await;
-            self.revoke_iam_token(&inst.id);
-            let scratch = format!("{}/{}", self.config.scratch_root, inst.id);
-            let _ = std::fs::remove_dir_all(&scratch);
+            self.cleanup_instance_local_state(&inst.id);
             self.store
                 .finish_instance(
                     &inst.id,
@@ -1042,9 +1075,7 @@ impl Agent {
                 .stop_and_remove(cid, i64::from(svc.drain_seconds).max(1))
                 .await;
         }
-        self.revoke_iam_token(&inst.id);
-        let scratch = format!("{}/{}", self.config.scratch_root, inst.id);
-        let _ = std::fs::remove_dir_all(&scratch);
+        self.cleanup_instance_local_state(&inst.id);
 
         self.store
             .finish_instance(
@@ -1059,12 +1090,14 @@ impl Agent {
         Ok(true)
     }
 
-    fn revoke_iam_token(&self, instance_id: &str) {
+    /// Revokes the instance's IAM grant and deletes its scratch dir once its container is gone.
+    fn cleanup_instance_local_state(&self, instance_id: &str) {
         if let Some(token) = self.instance_iam_tokens.lock().unwrap().remove(instance_id) {
             self.iam.revoke_token(&token);
         }
         // Also revoke any persisted grant for this instance_id across agent restarts.
         self.iam.revoke_by_instance(instance_id);
+        let _ = std::fs::remove_dir_all(format!("{}/{}", self.config.scratch_root, instance_id));
     }
 }
 

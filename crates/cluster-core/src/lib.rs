@@ -14,4 +14,4 @@ pub use model::{
     MissedPolicy, Node, NodeStatus, Route, SecretRef, Service, Slot, compute_config_hash,
     hex_encode,
 };
-pub use store::Store;
+pub use store::{StaleNodes, Store};

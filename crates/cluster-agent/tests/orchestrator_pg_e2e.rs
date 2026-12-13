@@ -290,6 +290,10 @@ CLEANUP_TOKEN = "cron-env-value-must-not-leak"
     assert_eq!(latest_dep[0].status, DeploymentStatus::Succeeded);
 
     // 3. Automatic rollback when a bad v3 image OOMKills on startup!
+    let v2_cids: std::collections::HashSet<_> = after_roll
+        .iter()
+        .filter_map(|i| i.container_id.clone())
+        .collect();
     rt1.mark_image_oom("ecr/caper:v3-oom");
     rt2.mark_image_oom("ecr/caper:v3-oom");
     store
@@ -317,6 +321,21 @@ CLEANUP_TOKEN = "cron-env-value-must-not-leak"
             .as_deref()
             .unwrap_or("")
             .contains("out of memory")
+    );
+    // The v2 replicas that never stopped serving are adopted, not restarted.
+    let after_rollback = store.list_instances(Some("caper-api"), true).await.unwrap();
+    let after_rollback_cids: std::collections::HashSet<_> = after_rollback
+        .iter()
+        .filter_map(|i| i.container_id.clone())
+        .collect();
+    assert_eq!(
+        after_rollback_cids, v2_cids,
+        "rollback must keep the healthy v2 containers instead of replacing them"
+    );
+    assert!(
+        after_rollback
+            .iter()
+            .all(|i| i.generation == svc.desired_generation && i.status == InstanceStatus::Healthy)
     );
 
     // 4. Direct AWS Secrets Manager sync triggers rolling update with new secret value!
@@ -476,4 +495,55 @@ CLEANUP_TOKEN = "cron-env-value-must-not-leak"
         .await
         .unwrap();
     assert!(tail.unwrap_or_default().contains("out of memory"));
+
+    // 9. A deploy that replaces an unfinished one closes it instead of leaving it in_progress.
+    let first = store
+        .deploy_service_image("caper-api", "ecr/caper:v5", None)
+        .await
+        .unwrap();
+    let second = store
+        .deploy_service_image("caper-api", "ecr/caper:v6", None)
+        .await
+        .unwrap();
+    let deps = store.list_deployments("caper-api", 2).await.unwrap();
+    let first_now = deps.iter().find(|d| d.id == first.id).unwrap();
+    assert_eq!(first_now.status, DeploymentStatus::Failed);
+    assert!(first_now.finished_at.is_some());
+    assert_eq!(
+        store
+            .active_deployment("caper-api")
+            .await
+            .unwrap()
+            .map(|d| d.id),
+        Some(second.id)
+    );
+
+    // 10. A node acting on a stale snapshot cannot mark a draining instance healthy again.
+    let victim = store
+        .list_instances(Some("caper-api"), true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|i| i.status == InstanceStatus::Healthy)
+        .unwrap();
+    store.start_instance_drain(&victim.id).await.unwrap();
+    let resurrected = store
+        .update_instance_running(
+            &victim.id,
+            victim.container_id.as_deref().unwrap(),
+            victim.host_port,
+            InstanceStatus::Healthy,
+        )
+        .await
+        .unwrap();
+    assert!(!resurrected);
+    assert_eq!(
+        store
+            .get_instance(&victim.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        InstanceStatus::Draining
+    );
 }
