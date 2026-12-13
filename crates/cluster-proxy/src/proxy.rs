@@ -113,7 +113,7 @@ impl ProxyHttp for ClusterProxy {
 
     fn fail_to_connect(
         &self,
-        session: &mut Session,
+        _session: &mut Session,
         _peer: &HttpPeer,
         ctx: &mut Self::CTX,
         mut e: Box<Error>,
@@ -121,10 +121,10 @@ impl ProxyHttp for ClusterProxy {
         if let Some(sel) = &ctx.selected {
             self.ejection.record_failure(&sel.endpoint.instance_id);
         }
-        // Automatically retry idempotent methods on another healthy backend.
-        let method = &session.req_header().method;
-        let idempotent = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
-        if idempotent && ctx.retries < 2 {
+        // The connection never opened, so the upstream saw no part of the request: retrying
+        // on another backend is safe for every method, including a POST that hit a container
+        // replaced mid-rollout.
+        if ctx.retries < 2 {
             ctx.retries += 1;
             e.set_retry(true);
         }

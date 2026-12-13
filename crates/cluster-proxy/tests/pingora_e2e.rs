@@ -2,7 +2,7 @@ use arc_swap::ArcSwap;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::http::HeaderMap;
-use axum::routing::get;
+use axum::routing::{get, post};
 use chrono::Utc;
 use cluster_core::{
     ClusterSnapshot, Instance, InstanceStatus, MatchType, Node, NodeStatus, Route, Slot,
@@ -33,6 +33,10 @@ async fn spawn_http_backend(label: &'static str) -> u16 {
                     .unwrap_or("");
                 format!("{label}|auth={auth}|media={media}")
             }),
+        )
+        .route(
+            "/api/echo",
+            post(move |body: String| async move { format!("{label}:{body}") }),
         )
         .route(
             "/api/chat/events",
@@ -285,4 +289,71 @@ async fn pingora_routes_headers_websockets_preview_and_atomic_blue_green_flip() 
     // Metrics recorded per route.
     let snap = metrics.snapshot();
     assert!(snap.get("caper.chat/api").map(|s| s.requests).unwrap_or(0) >= 6);
+}
+
+#[tokio::test]
+async fn connect_failures_retry_every_method_on_another_backend() {
+    let live_port = spawn_http_backend("live").await;
+    // Nothing listens here, like a container that just exited mid-rollout.
+    let dead_port = free_port();
+    let gw_port = spawn_http_backend("gateway").await;
+    let proxy_port = free_port();
+
+    let mut snapshot = build_snapshot(
+        1,
+        dead_port,
+        InstanceStatus::Healthy,
+        live_port,
+        gw_port,
+        100,
+        0,
+    );
+    // Put both caper-api instances in the blue slot so round-robin alternates between them.
+    for inst in &mut snapshot.instances {
+        inst.slot = Slot::Blue;
+    }
+    let table = Arc::new(ArcSwap::from_pointee(RoutingTable::from_snapshot(
+        &snapshot, "node-1",
+    )));
+    {
+        let table = table.clone();
+        let metrics = RouteMetrics::new();
+        std::thread::spawn(move || {
+            let _ = run_pingora_forever(
+                vec![format!("127.0.0.1:{proxy_port}")],
+                "node-1".into(),
+                table,
+                metrics,
+            );
+        });
+    }
+
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{proxy_port}/api/echo");
+    let mut ready = false;
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+            .await
+            .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(ready, "Pingora proxy did not become ready in time");
+
+    // The upstream never saw a request whose connection failed, so even POST is safe to
+    // send to the other backend instead of failing.
+    for i in 0..6 {
+        let resp = client
+            .post(&url)
+            .header("Host", "caper.chat")
+            .body(format!("req-{i}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "POST #{i}");
+        assert_eq!(resp.text().await.unwrap(), format!("live:req-{i}"));
+    }
 }

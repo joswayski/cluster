@@ -21,7 +21,7 @@ pub struct ContainerSpec {
     pub memory_mb: i32,
     /// cgroups v2 CPU weight (1..=10000); avoids Linux CFS hard throttling cliffs.
     pub cpu_weight: i32,
-    /// Optional local scratch directory mounted at `/var/tmp/scratch`.
+    /// Optional local scratch directory mounted at `/tmp` and `/var/tmp/scratch`.
     pub scratch_dir: Option<String>,
     /// Extra `/etc/hosts` entries (`"service:ip"`) for CoreDNS-free internal service calls via Pingora.
     pub extra_hosts: Vec<String>,

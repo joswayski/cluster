@@ -112,6 +112,14 @@ impl ContainerRuntime for BollardRuntime {
         if let Some(scratch) = &spec.scratch_dir {
             std::fs::create_dir_all(scratch)
                 .with_context(|| format!("creating scratch dir {scratch}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(scratch, std::fs::Permissions::from_mode(0o1777));
+            }
+            // Same layout as the OCI runtime: `/tmp` and `/var/tmp/scratch` both live on the
+            // host scratch disk, so large temp files never fill the container's writable layer.
+            binds.push(format!("{scratch}:/tmp:rw"));
             binds.push(format!("{scratch}:/var/tmp/scratch:rw"));
         }
 
@@ -169,12 +177,23 @@ impl ContainerRuntime for BollardRuntime {
             .await
             .context("creating container")?;
 
-        self.client
+        let started = self
+            .client
             .start_container(&created.id, None::<StartContainerOptions<String>>)
             .await
-            .context("starting container")?;
-
-        let inspected = self.inspect_container(&created.id).await?;
+            .context("starting container");
+        let inspected = match started {
+            Ok(()) => self.inspect_container(&created.id).await,
+            Err(err) => Err(err),
+        };
+        let inspected = match inspected {
+            Ok(inspected) => inspected,
+            Err(err) => {
+                // The caller never learns this container's ID, so nothing else would remove it.
+                let _ = self.stop_and_remove(&created.id, 0).await;
+                return Err(err);
+            }
+        };
         info!(
             service = %spec.service_name,
             instance = %spec.instance_id,
