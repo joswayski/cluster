@@ -3,7 +3,7 @@ use crate::reconciler::Agent;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -12,6 +12,7 @@ use cluster_proxy::RouteMetrics;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -105,15 +106,44 @@ pub(crate) fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Resu
 
 /// Authorizes Admin UI endpoints (read-only views plus `secrets/sync` and `cron/run`) via
 /// either the bearer `CLUSTER_ADMIN_TOKEN` OR verified Cloudflare Access headers forwarded
-/// by local `cloudflared` on loopback (never used for `exec`, raw `logs`, or `metrics`).
-pub(crate) fn check_ui_auth(headers: &HeaderMap, st: &AdminState) -> Result<(), StatusCode> {
-    if st.auth_token.is_some() && check_auth(headers, &st.auth_token).is_ok() {
+/// by local `cloudflared` strictly over loopback (never used for `exec`, raw `logs`, or `metrics`).
+pub(crate) fn check_ui_auth(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    st: &AdminState,
+) -> Result<(), StatusCode> {
+    authorize_ui_request(
+        peer_ip,
+        headers,
+        &st.auth_token,
+        &st.cf_access,
+        Utc::now().timestamp(),
+    )
+}
+
+fn authorize_ui_request(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    auth_token: &Option<String>,
+    cf_access: &Option<CfAccessConfig>,
+    now_unix: i64,
+) -> Result<(), StatusCode> {
+    if auth_token.is_some() && check_auth(headers, auth_token).is_ok() {
         return Ok(());
     }
-    if let Some(cfg) = &st.cf_access
-        && check_cf_access_headers(headers, cfg, Utc::now().timestamp())
-    {
-        return Ok(());
+    if let Some(cfg) = cf_access {
+        if peer_ip.is_some_and(|ip| ip.is_loopback()) {
+            if check_cf_access_headers(headers, cfg, now_unix) {
+                return Ok(());
+            }
+        } else if headers.contains_key("cf-access-jwt-assertion")
+            || extract_cookie(headers, "CF_Authorization").is_some()
+        {
+            tracing::warn!(
+                ?peer_ip,
+                "rejected CF Access UI request from non-loopback peer"
+            );
+        }
     }
     Err(StatusCode::UNAUTHORIZED)
 }
@@ -364,11 +394,12 @@ async fn run_exec_ws(
 
 async fn handle_secrets_sync(
     State(st): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<SyncSecretsQuery>,
 ) -> Result<impl IntoResponse, StatusCode> {
     if st.auth_token.is_some() || st.cf_access.is_some() {
-        check_ui_auth(&headers, &st)?;
+        check_ui_auth(Some(peer.ip()), &headers, &st)?;
     }
     let updated = st
         .agent
@@ -380,11 +411,12 @@ async fn handle_secrets_sync(
 
 async fn handle_cron_run(
     State(st): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, StatusCode> {
     if st.auth_token.is_some() || st.cf_access.is_some() {
-        check_ui_auth(&headers, &st)?;
+        check_ui_auth(Some(peer.ip()), &headers, &st)?;
     }
     let started = st
         .cron
@@ -492,5 +524,106 @@ mod tests {
             .unwrap(),
         );
         assert!(!check_cf_access_headers(&hdrs, &cfg, now));
+    }
+
+    #[test]
+    fn ui_auth_restricts_cf_access_to_loopback_peers() {
+        let cfg = Some(CfAccessConfig {
+            allowed_email: "contact@josevalerio.com".into(),
+            aud: "aud-123".into(),
+        });
+        let token = Some("secret-admin-token".to_string());
+        let now = 1_800_000_000;
+        let jwt = make_jwt(&json!({
+            "email": "contact@josevalerio.com",
+            "aud": ["aud-123"],
+            "exp": now + 600
+        }));
+
+        // JWT-only header (no Cf-Access-Authenticated-User-Email) succeeds on loopback.
+        let mut cf_hdrs = HeaderMap::new();
+        cf_hdrs.insert(
+            "cf-access-jwt-assertion",
+            HeaderValue::from_str(&jwt).unwrap(),
+        );
+        assert_eq!(
+            authorize_ui_request(
+                Some("127.0.0.1".parse().unwrap()),
+                &cf_hdrs,
+                &token,
+                &cfg,
+                now
+            ),
+            Ok(())
+        );
+        // Same CF Access JWT from VPC peer or container subnet is rejected.
+        assert_eq!(
+            authorize_ui_request(
+                Some("10.20.0.245".parse().unwrap()),
+                &cf_hdrs,
+                &token,
+                &cfg,
+                now
+            ),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            authorize_ui_request(
+                Some("10.88.0.5".parse().unwrap()),
+                &cf_hdrs,
+                &token,
+                &cfg,
+                now
+            ),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            authorize_ui_request(None, &cf_hdrs, &token, &cfg, now),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+
+        // CF_Authorization cookie fallback works on loopback, rejected off loopback.
+        let mut cookie_hdrs = HeaderMap::new();
+        cookie_hdrs.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("CF_Authorization={jwt}")).unwrap(),
+        );
+        assert_eq!(
+            authorize_ui_request(
+                Some("::1".parse().unwrap()),
+                &cookie_hdrs,
+                &token,
+                &cfg,
+                now
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_ui_request(
+                Some("10.20.1.11".parse().unwrap()),
+                &cookie_hdrs,
+                &token,
+                &cfg,
+                now
+            ),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+
+        // Bearer token works from VPC peer IP (used for peer metrics/log proxying).
+        let mut bearer_hdrs = HeaderMap::new();
+        bearer_hdrs.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer secret-admin-token"),
+        );
+        assert_eq!(
+            authorize_ui_request(
+                Some("10.20.0.245".parse().unwrap()),
+                &bearer_hdrs,
+                &token,
+                &cfg,
+                now
+            ),
+            Ok(())
+        );
     }
 }

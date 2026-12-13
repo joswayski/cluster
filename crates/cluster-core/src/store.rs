@@ -1417,6 +1417,10 @@ impl Store {
             r#"
             SELECT json_build_object(
               'leader', (SELECT holder_node_id FROM leases WHERE name = 'leader' AND expires_at >= now()),
+              'nodes', COALESCE((SELECT json_agg(t) FROM (
+                  SELECT id, vpc_ip, tailscale_ip, admin_port, az, status,
+                         cpu_millicores, memory_mb, agent_version, last_heartbeat_at
+                  FROM nodes ORDER BY id) t), '[]'::json),
               'recent_instances', COALESCE((SELECT json_agg(t) FROM (
                   SELECT id, service_name, node_id, slot, generation, image, config_hash, secrets_digest,
                          host_port, container_id, status, exit_reason, exit_code,

@@ -109,31 +109,17 @@ pub async fn run_daemon(
         }
     });
 
-    // 3. Spawn Tailscale/VPC admin HTTP+WS server.
-    // Only trust Cloudflare Access headers when the admin API listens on loopback
-    // (where local `cloudflared` has already cryptographically verified the Access JWT).
-    let is_loopback_admin = opts
-        .admin_bind
-        .parse::<std::net::SocketAddr>()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or(false);
-    let cf_access = match opts.ui_cf_access {
-        Some(cfg) if is_loopback_admin => {
-            info!(
-                email = %cfg.allowed_email,
-                "enabled Cloudflare Access auth for Admin UI on loopback admin listener"
-            );
-            Some(cfg)
-        }
-        Some(_) => {
-            warn!(
-                bind = %opts.admin_bind,
-                "ignoring CLUSTER_UI_CF_ACCESS_* because admin_bind is not loopback"
-            );
-            None
-        }
-        None => None,
-    };
+    // 3. Spawn VPC/loopback admin HTTP+WS server.
+    // Cloudflare Access headers are enforced per-connection to loopback peers only
+    // (`peer.ip().is_loopback()` in `check_ui_auth`), so binding `0.0.0.0:9443` safely
+    // supports peer-to-peer bearer-authenticated metrics/logs inside the VPC security group
+    // while keeping Cloudflare Access strictly local to host `cloudflared`.
+    let cf_access = opts.ui_cf_access.inspect(|cfg| {
+        info!(
+            email = %cfg.allowed_email,
+            "enabled Cloudflare Access auth for Admin UI (loopback peers only)"
+        );
+    });
     let admin_router = build_admin_router(AdminState {
         agent: agent.clone(),
         cron: cron.clone(),
@@ -145,7 +131,12 @@ pub async fn run_daemon(
     let admin_listener = tokio::net::TcpListener::bind(&opts.admin_bind).await?;
     info!(bind = %opts.admin_bind, "node admin API listening");
     tokio::spawn(async move {
-        if let Err(err) = axum::serve(admin_listener, admin_router).await {
+        if let Err(err) = axum::serve(
+            admin_listener,
+            admin_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        {
             error!(error = %err, "admin API exited");
         }
     });

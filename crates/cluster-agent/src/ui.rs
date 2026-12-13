@@ -13,13 +13,14 @@
 use crate::admin::{AdminState, LogsQuery, check_ui_auth, local_logs};
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use chrono::Utc;
 use cluster_core::{ClusterSnapshot, NodeStatus};
 use serde_json::{Value, json};
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -49,7 +50,10 @@ impl Default for UiState {
 
 pub fn router() -> Router<AdminState> {
     Router::new()
-        .route("/", get(|| async { Redirect::temporary("/ui") }))
+        .route(
+            "/",
+            get(|| async { asset(INDEX_HTML, "text/html; charset=utf-8") }),
+        )
         .route(
             "/ui",
             get(|| async { asset(INDEX_HTML, "text/html; charset=utf-8") }),
@@ -88,14 +92,18 @@ fn asset(body: &'static str, content_type: &'static str) -> Response {
 
 /// The UI requires either `CLUSTER_ADMIN_TOKEN` or loopback Cloudflare Access config
 /// (`CLUSTER_UI_CF_ACCESS_EMAIL` + `CLUSTER_UI_CF_ACCESS_AUD`).
-fn require_token(headers: &HeaderMap, st: &AdminState) -> Result<(), (StatusCode, &'static str)> {
+fn require_token(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    st: &AdminState,
+) -> Result<(), (StatusCode, &'static str)> {
     if st.auth_token.is_none() && st.cf_access.is_none() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "admin UI disabled: configure CLUSTER_ADMIN_TOKEN or Cloudflare Access",
         ));
     }
-    check_ui_auth(headers, st).map_err(|s| (s, "unauthorized"))
+    check_ui_auth(peer_ip, headers, st).map_err(|s| (s, "unauthorized"))
 }
 
 fn json_response(body: Bytes) -> Response {
@@ -121,8 +129,12 @@ async fn current_snapshot(st: &AdminState) -> anyhow::Result<ClusterSnapshot> {
     }
 }
 
-async fn overview(State(st): State<AdminState>, headers: HeaderMap) -> Response {
-    if let Err(e) = require_token(&headers, &st) {
+async fn overview(
+    State(st): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = require_token(Some(peer.ip()), &headers, &st) {
         return e.into_response();
     }
     // Holding the lock while building makes concurrent tabs share one query.
@@ -204,6 +216,14 @@ fn build_overview(
         .collect();
     let take =
         |extras: &mut Value, k: &str| extras.get_mut(k).map(Value::take).unwrap_or(Value::Null);
+    // Prefer live node rows from `admin_ui_extras` so `last_heartbeat_at` reflects the
+    // 5s heartbeat loop even when `cluster_state.revision` has not changed recently.
+    let live_nodes = take(&mut extras, "nodes");
+    let nodes = if live_nodes.is_array() {
+        live_nodes
+    } else {
+        serde_json::to_value(&snap.nodes).unwrap_or(Value::Array(vec![]))
+    };
     json!({
         "served_by": st.agent.config.node_id,
         "agent_version": env!("CARGO_PKG_VERSION"),
@@ -212,7 +232,7 @@ fn build_overview(
         "snapshot_captured_at": snap.captured_at,
         "db_error": db_error,
         "leader": take(&mut extras, "leader"),
-        "nodes": snap.nodes,
+        "nodes": nodes,
         "services": services,
         "instances": instances,
         "routes": snap.routes,
@@ -225,8 +245,12 @@ fn build_overview(
 }
 
 /// Pingora route counters from every node; each node only counts the requests it proxied.
-async fn metrics(State(st): State<AdminState>, headers: HeaderMap) -> Response {
-    if let Err(e) = require_token(&headers, &st) {
+async fn metrics(
+    State(st): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = require_token(Some(peer.ip()), &headers, &st) {
         return e.into_response();
     }
     let nodes = match current_snapshot(&st).await {
@@ -276,11 +300,12 @@ async fn metrics(State(st): State<AdminState>, headers: HeaderMap) -> Response {
 /// persisted crash tail when that node is unreachable.
 async fn instance_logs(
     State(st): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<LogsQuery>,
 ) -> Response {
-    if let Err(e) = require_token(&headers, &st) {
+    if let Err(e) = require_token(Some(peer.ip()), &headers, &st) {
         return e.into_response();
     }
     let tail = q.tail.min(MAX_LOG_TAIL);
@@ -342,10 +367,11 @@ fn text_stream(mut resp: Response) -> Response {
 /// Saved failure log tail of a deployment (`deployment`) or cron run (`cron_run`).
 async fn persisted_tail(
     State(st): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path((kind, id)): Path<(String, i64)>,
 ) -> Response {
-    if let Err(e) = require_token(&headers, &st) {
+    if let Err(e) = require_token(Some(peer.ip()), &headers, &st) {
         return e.into_response();
     }
     match st.agent.store.persisted_log_tail(&kind, id).await {
