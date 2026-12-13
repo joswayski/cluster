@@ -27,7 +27,7 @@ use tracing_subscriber::EnvFilter;
 )]
 struct Cli {
     /// Postgres connection URL (e.g. PlanetScale Postgres)
-    #[arg(long, env = "DATABASE_URL", global = true)]
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true, global = true)]
     database_url: Option<String>,
 
     /// Postgres schema for cluster tables (default: `public`, matching dedicated databases;
@@ -41,7 +41,12 @@ struct Cli {
     schema: String,
 
     /// Optional bearer token for node admin API calls (logs, exec, secrets sync)
-    #[arg(long, env = "CLUSTER_ADMIN_TOKEN", global = true)]
+    #[arg(
+        long,
+        env = "CLUSTER_ADMIN_TOKEN",
+        hide_env_values = true,
+        global = true
+    )]
     admin_token: Option<String>,
 
     #[command(subcommand)]
@@ -79,7 +84,7 @@ struct JoinArgs {
     cache_path: String,
     #[arg(long, default_value = "/var/tmp/cluster-scratch")]
     scratch_root: String,
-    #[arg(long, env = "AXIOM_TOKEN")]
+    #[arg(long, env = "AXIOM_TOKEN", hide_env_values = true)]
     axiom_token: Option<String>,
     #[arg(long, env = "AXIOM_DATASET")]
     axiom_dataset: Option<String>,
@@ -95,7 +100,7 @@ struct JoinArgs {
     ui_cf_access_team: Option<String>,
     /// Secret that enables `X-Cluster-Slot` blue-green previews: requests must also send it
     /// as `X-Cluster-Preview-Token`. Without it, previews are off
-    #[arg(long, env = "CLUSTER_PREVIEW_TOKEN")]
+    #[arg(long, env = "CLUSTER_PREVIEW_TOKEN", hide_env_values = true)]
     preview_token: Option<String>,
     /// Use in-memory mock runtime & secrets (for local dry runs without Podman/AWS)
     #[arg(long)]
@@ -270,13 +275,16 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Take systemd's listening sockets (and clear `LISTEN_*`) before Tokio starts threads.
+    let inherited_listeners = cluster_agent::take_systemd_listeners();
+
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(async_main())
+        .block_on(async_main(inherited_listeners))
 }
 
-async fn async_main() -> anyhow::Result<()> {
+async fn async_main(inherited_listeners: Vec<std::net::TcpListener>) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -325,6 +333,8 @@ async fn async_main() -> anyhow::Result<()> {
                     tailscale_ip.as_deref(),
                     &az,
                     &proxy_binds,
+                    &admin_bind,
+                    iam_broker_port,
                 );
                 return Ok(());
             }
@@ -413,6 +423,7 @@ async fn async_main() -> anyhow::Result<()> {
                 preview_token: preview_token.filter(|t| !t.is_empty()),
                 axiom_token,
                 axiom_dataset,
+                inherited_listeners,
             };
             run_daemon(opts, store, runtime, secrets, iam).await?;
             return Ok(());
@@ -1314,7 +1325,39 @@ fn print_systemd_unit(
     tailscale_ip: Option<&str>,
     az: &str,
     proxy_binds: &[String],
+    admin_bind: &str,
+    iam_broker_port: i32,
 ) {
+    // The socket unit owns every listening socket, so connections wait in the kernel instead
+    // of being refused while the agent restarts. `10.88.0.1:8080` is the internal proxy on
+    // the container bridge, which doesn't exist yet at boot (hence `FreeBind`).
+    let wildcard = proxy_binds
+        .iter()
+        .any(|b| b == "0.0.0.0:8080" || b == "[::]:8080");
+    let internal = (!wildcard).then_some("10.88.0.1:8080");
+    let listens: String = proxy_binds
+        .iter()
+        .map(String::as_str)
+        .chain(internal)
+        .chain([admin_bind])
+        .map(|b| format!("ListenStream={b}\n"))
+        .collect();
+    println!(
+        r#"# /etc/systemd/system/cluster-agent.socket
+[Unit]
+Description=cluster agent listening sockets (kept open across agent restarts)
+
+[Socket]
+{listens}ListenStream=0.0.0.0:{iam_broker_port}
+FreeBind=yes
+Backlog=4096
+Service=cluster-agent.service
+
+[Install]
+WantedBy=sockets.target
+
+# /etc/systemd/system/cluster-agent.service"#
+    );
     let binds: String = proxy_binds
         .iter()
         .map(|b| format!("--proxy-bind {b}"))
@@ -1326,13 +1369,14 @@ fn print_systemd_unit(
     println!(
         r#"[Unit]
 Description=cluster node agent and Pingora edge proxy
-After=network-online.target podman.socket
+After=network-online.target podman.socket cluster-agent.socket
 Wants=network-online.target podman.socket
+Requires=cluster-agent.socket
 
 [Service]
 Type=simple
 EnvironmentFile=/etc/cluster/agent.env
-ExecStart=/usr/local/bin/cluster join --node-id {node_id} --vpc-ip {vpc_ip}{ts_flag} --az {az} {binds}
+ExecStart=/usr/local/bin/cluster join --node-id {node_id} --vpc-ip {vpc_ip}{ts_flag} --az {az} {binds} --admin-bind {admin_bind}
 Restart=always
 RestartSec=2
 LimitNOFILE=65536

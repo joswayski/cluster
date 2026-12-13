@@ -13,8 +13,10 @@ use crate::secrets::SecretProvider;
 use arc_swap::ArcSwap;
 use chrono::Utc;
 use cluster_core::Store;
-use cluster_proxy::{RouteMetrics, RoutingTable, run_pingora_forever};
+use cluster_proxy::{ClusterProxy, InFlight, ProxyServer, RouteMetrics, RoutingTable};
 use cluster_runtime::ContainerRuntime;
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -28,6 +30,92 @@ pub struct DaemonOptions {
     pub preview_token: Option<String>,
     pub axiom_token: Option<String>,
     pub axiom_dataset: Option<String>,
+    /// Listening sockets from systemd socket activation (`take_systemd_listeners`). The
+    /// proxy, admin API and IAM broker serve on the ones matching their bind addresses, so
+    /// those sockets stay open, and queue new connections, while the agent restarts.
+    pub inherited_listeners: Vec<TcpListener>,
+}
+
+/// Longest a stopping agent waits for in-flight proxied requests to finish.
+const PROXY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Takes the listening sockets systemd passed this process (`LISTEN_PID`/`LISTEN_FDS`) and
+/// makes them close-on-exec, so containers and helper processes never inherit them.
+/// Call at startup before spawning threads: it removes `LISTEN_*` from the environment.
+pub fn take_systemd_listeners() -> Vec<TcpListener> {
+    let for_us = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|pid| pid.parse::<u32>().ok())
+        == Some(std::process::id());
+    let count = std::env::var("LISTEN_FDS")
+        .ok()
+        .and_then(|n| n.parse::<i32>().ok())
+        .unwrap_or(0);
+    // SAFETY: called at process startup before any other thread exists.
+    unsafe {
+        for var in ["LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"] {
+            std::env::remove_var(var);
+        }
+    }
+    if !for_us {
+        return Vec::new();
+    }
+    (3..3 + count)
+        .filter_map(|fd| {
+            // SAFETY: systemd passes this process descriptors 3..3+LISTEN_FDS; this only
+            // borrows one long enough to duplicate it, and fails cleanly if it was closed.
+            let dup = unsafe { BorrowedFd::borrow_raw(fd) }
+                .try_clone_to_owned()
+                .ok()?;
+            // The duplicate is close-on-exec; close the inheritable original.
+            // SAFETY: `fd` is open (it was just duplicated) and nothing else owns it.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+            let listener = TcpListener::from(dup);
+            listener.local_addr().ok()?;
+            Some(listener)
+        })
+        .collect()
+}
+
+/// Removes and returns the inherited listener bound to `bind`, if there is one.
+fn take_inherited(inherited: &mut Vec<TcpListener>, bind: &str) -> Option<TcpListener> {
+    let want: SocketAddr = bind.parse().ok()?;
+    let index = inherited
+        .iter()
+        .position(|l| l.local_addr().is_ok_and(|addr| addr == want))?;
+    Some(inherited.swap_remove(index))
+}
+
+/// Serves on the inherited socket for `bind` when systemd passed one, else binds it.
+async fn listen(
+    inherited: &mut Vec<TcpListener>,
+    bind: &str,
+) -> anyhow::Result<tokio::net::TcpListener> {
+    match take_inherited(inherited, bind) {
+        Some(listener) => {
+            listener.set_nonblocking(true)?;
+            info!(bind, "using listening socket from systemd");
+            Ok(tokio::net::TcpListener::from_std(listener)?)
+        }
+        None => Ok(tokio::net::TcpListener::bind(bind).await?),
+    }
+}
+
+/// Waits for in-flight proxied requests to finish before the process exits. Pingora has
+/// already stopped accepting; with socket activation, new connections wait in the
+/// systemd-held socket for the next agent instead of being refused.
+async fn drain_proxy(in_flight: &InFlight) {
+    // A connection Pingora accepted just before the signal isn't counted until its request
+    // headers arrive, which takes milliseconds; give those a moment to register.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let deadline = tokio::time::Instant::now() + PROXY_DRAIN_TIMEOUT;
+    while in_flight.count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    match in_flight.count() {
+        0 => info!("proxy drained"),
+        left => warn!(left, "stopping with proxied requests still in flight"),
+    }
 }
 
 /// A ticker that waits a full period after a slow tick instead of firing the missed
@@ -51,10 +139,14 @@ pub async fn run_daemon(
     secrets: Arc<dyn SecretProvider>,
     iam: LocalIamBroker,
 ) -> anyhow::Result<()> {
+    let mut inherited = opts.inherited_listeners;
+    // `Agent::new` fills this from the local snapshot cache, so the proxy routes to the
+    // containers that kept running across a restart before Postgres answers.
     let routing_table = Arc::new(ArcSwap::from_pointee(RoutingTable::empty(
         &opts.agent_config.node_id,
     )));
     let metrics = RouteMetrics::new();
+    let in_flight = InFlight::default();
 
     if let (Some(token), Some(dataset)) = (opts.axiom_token, opts.axiom_dataset) {
         metrics.clone().spawn_axiom_flusher(token, dataset);
@@ -68,21 +160,8 @@ pub async fn run_daemon(
         iam.clone(),
         routing_table.clone(),
     ));
-    agent.register_node().await?;
-
-    let cron = Arc::new(CronRunner::new(
-        opts.agent_config.node_id.clone(),
-        opts.agent_config.vpc_ip.clone(),
-        opts.agent_config.iam_broker_port,
-        store.clone(),
-        runtime,
-        secrets,
-        iam.clone(),
-    ));
-    if let Err(err) = cron.recover_after_restart().await {
-        warn!(error = %err, "failed to recover cron runs interrupted by a restart");
-    }
-
+    // The proxy and IAM broker start before anything touches Postgres, so a restarting
+    // agent serves traffic and credentials again as soon as the process is up.
     // 0. Ensure host container networking (e.g. `cluster0` bridge with `10.88.0.1`) exists
     //    before Pingora binds the internal service-discovery listener.
     if let Err(err) = agent.runtime.ensure_network_ready().await {
@@ -101,16 +180,32 @@ pub async fn run_daemon(
                 binds.push(internal_bind);
             }
         }
-        let node_id = opts.agent_config.node_id.clone();
-        let table = routing_table.clone();
-        let proxy_metrics = metrics.clone();
-        let preview_token = opts.preview_token.clone();
+        let inherited_binds: Vec<(String, TcpListener)> = binds
+            .iter()
+            .filter_map(|bind| Some((bind.clone(), take_inherited(&mut inherited, bind)?)))
+            .collect();
+        if !inherited_binds.is_empty() {
+            info!(
+                binds = ?inherited_binds.iter().map(|(b, _)| b).collect::<Vec<_>>(),
+                "proxy using listening sockets from systemd"
+            );
+        }
+        let mut proxy = ClusterProxy::new(
+            opts.agent_config.node_id.clone(),
+            routing_table.clone(),
+            metrics.clone(),
+            opts.preview_token.clone(),
+        );
+        proxy.in_flight = in_flight.clone();
+        let server = ProxyServer {
+            bind_addrs: binds,
+            inherited: inherited_binds,
+            proxy,
+        };
         std::thread::Builder::new()
             .name("pingora-proxy".into())
             .spawn(move || {
-                if let Err(err) =
-                    run_pingora_forever(binds, node_id, table, proxy_metrics, preview_token)
-                {
+                if let Err(err) = server.run_forever() {
                     error!(error = %err, "Pingora proxy exited with error");
                 }
             })?;
@@ -120,13 +215,29 @@ pub async fn run_daemon(
     //    is not exposed in EC2 security groups) so containers reach it via the AWS-SDK-allowlisted
     //    link-local IP `169.254.170.2:9444` attached to `cluster0`.
     let iam_bind = format!("0.0.0.0:{}", opts.agent_config.iam_broker_port);
-    let iam_listener = tokio::net::TcpListener::bind(&iam_bind).await?;
+    let iam_listener = listen(&mut inherited, &iam_bind).await?;
+    let iam_router = iam.clone().router();
     info!(bind = %iam_bind, "ECS-style IAM credential broker listening");
     tokio::spawn(async move {
-        if let Err(err) = axum::serve(iam_listener, iam.router()).await {
+        if let Err(err) = axum::serve(iam_listener, iam_router).await {
             error!(error = %err, "IAM broker exited");
         }
     });
+
+    agent.register_node().await?;
+
+    let cron = Arc::new(CronRunner::new(
+        opts.agent_config.node_id.clone(),
+        opts.agent_config.vpc_ip.clone(),
+        opts.agent_config.iam_broker_port,
+        store.clone(),
+        runtime,
+        secrets,
+        iam.clone(),
+    ));
+    if let Err(err) = cron.recover_after_restart().await {
+        warn!(error = %err, "failed to recover cron runs interrupted by a restart");
+    }
 
     // 3. Spawn VPC/loopback admin HTTP+WS server.
     // Cloudflare Access headers are enforced per-connection to loopback peers only
@@ -152,7 +263,10 @@ pub async fn run_daemon(
         cf_access,
         ui: Default::default(),
     });
-    let admin_listener = tokio::net::TcpListener::bind(&opts.admin_bind).await?;
+    let admin_listener = listen(&mut inherited, &opts.admin_bind).await?;
+    for unused in inherited.drain(..) {
+        warn!(addr = ?unused.local_addr().ok(), "ignoring a systemd socket that matches no bind address");
+    }
     info!(bind = %opts.admin_bind, "node admin API listening");
     tokio::spawn(async move {
         if let Err(err) = axum::serve(
@@ -268,7 +382,8 @@ pub async fn run_daemon(
                 return Ok(());
             }
             _ = sigterm.recv() => {
-                info!("received SIGTERM, releasing leader lease and closing Postgres pool");
+                info!("received SIGTERM, draining proxy, releasing leader lease and closing Postgres pool");
+                drain_proxy(&in_flight).await;
                 let _ = store.release_lease("leader", &opts.agent_config.node_id).await;
                 store.pool().close().await;
                 return Ok(());

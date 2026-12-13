@@ -7,7 +7,7 @@ use chrono::Utc;
 use cluster_core::{
     ClusterSnapshot, Instance, InstanceStatus, MatchType, Node, NodeStatus, Route, Slot,
 };
-use cluster_proxy::{RouteMetrics, RoutingTable, run_pingora_forever};
+use cluster_proxy::{ClusterProxy, ProxyServer, RouteMetrics, RoutingTable, run_pingora_forever};
 use futures_util::{SinkExt, StreamExt};
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -452,5 +452,56 @@ async fn connect_failures_retry_every_method_on_another_backend() {
             .unwrap();
         assert_eq!(resp.status(), 200, "POST #{i}");
         assert_eq!(resp.text().await.unwrap(), format!("live:req-{i}"));
+    }
+}
+
+#[tokio::test]
+async fn serves_on_an_inherited_listening_socket() {
+    let blue_port = spawn_http_backend("blue-v1").await;
+    let green_port = spawn_http_backend("green-v2").await;
+    let gw_port = spawn_http_backend("gateway").await;
+    let snapshot = build_snapshot(
+        1,
+        blue_port,
+        InstanceStatus::Healthy,
+        green_port,
+        gw_port,
+        100,
+        0,
+    );
+    // Like a systemd socket: already bound and listening, and in blocking mode.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap().to_string();
+    {
+        let bind = bind.clone();
+        let table = Arc::new(ArcSwap::from_pointee(RoutingTable::from_snapshot(
+            &snapshot, "node-1",
+        )));
+        std::thread::spawn(move || {
+            let _ = ProxyServer {
+                bind_addrs: vec![bind.clone()],
+                inherited: vec![(bind, listener)],
+                proxy: ClusterProxy::new("node-1", table, RouteMetrics::new(), None),
+            }
+            .run_forever();
+        });
+    }
+
+    // Each request opens a new connection, so the proxy must keep accepting on the
+    // inherited socket rather than serve one connection and stall.
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for i in 0..5 {
+        let resp = client
+            .get(format!("http://{bind}/api/whoami"))
+            .header("Host", "caper.chat")
+            .send()
+            .await
+            .unwrap_or_else(|err| panic!("request #{i}: {err}"));
+        assert_eq!(resp.status(), 200, "request #{i}");
+        assert!(resp.text().await.unwrap().starts_with("blue-v1|"));
     }
 }

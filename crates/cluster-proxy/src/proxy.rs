@@ -5,8 +5,12 @@ use async_trait::async_trait;
 use cluster_core::Slot;
 use pingora::prelude::*;
 use pingora::proxy::{ProxyHttp, Session};
+use pingora::server::Fds;
+use pingora::server::configuration::{Opt, ServerConf};
 use std::collections::HashSet;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Selects a blue/green slot for previews; honored only with a valid preview token.
@@ -14,7 +18,34 @@ pub const SLOT_HEADER: &str = "x-cluster-slot";
 /// Shared secret that authorizes `X-Cluster-Slot`; never forwarded upstream.
 pub const PREVIEW_TOKEN_HEADER: &str = "x-cluster-preview-token";
 
+/// Requests the proxy is serving right now, not counting WebSockets and event streams
+/// (they never finish on their own). A stopping agent waits for this to reach zero so a
+/// restart doesn't cut ordinary requests off mid-response.
+#[derive(Clone, Default)]
+pub struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn enter(&self) -> InFlightGuard {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        InFlightGuard(self.0.clone())
+    }
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct RequestCtx {
+    /// Held for the life of the request; dropped early for WebSockets and event streams.
+    in_flight: Option<InFlightGuard>,
     started_at: Instant,
     /// `(service, route_key)` of the matched route, set before backend selection so
     /// requests that fail selection (503) are still counted.
@@ -33,6 +64,7 @@ pub struct ClusterProxy {
     /// When set, `X-Cluster-Slot` is honored only on requests carrying
     /// `X-Cluster-Preview-Token` equal to this value. When `None`, the slot header is ignored.
     pub preview_token: Option<String>,
+    pub in_flight: InFlight,
 }
 
 impl ClusterProxy {
@@ -49,6 +81,7 @@ impl ClusterProxy {
             metrics,
             add_served_by_header: true,
             preview_token: preview_token.filter(|t| !t.is_empty()),
+            in_flight: InFlight::default(),
         }
     }
 
@@ -85,6 +118,7 @@ impl ProxyHttp for ClusterProxy {
 
     fn new_ctx(&self) -> Self::CTX {
         RequestCtx {
+            in_flight: Some(self.in_flight.enter()),
             started_at: Instant::now(),
             route: None,
             selected: None,
@@ -135,6 +169,9 @@ impl ProxyHttp for ClusterProxy {
             .get("accept")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("text/event-stream"));
+        if is_upgrade || is_sse {
+            ctx.in_flight = None;
+        }
         let mut peer = HttpPeer::new(addr, false, String::new());
         peer.options.connection_timeout = Some(Duration::from_secs(3));
         peer.options.read_timeout = if is_upgrade || is_sse {
@@ -234,16 +271,74 @@ pub fn run_pingora_forever(
     metrics: Arc<RouteMetrics>,
     preview_token: Option<String>,
 ) -> anyhow::Result<()> {
-    let mut server = Server::new(None)?;
-    server.bootstrap();
-
-    let proxy = ClusterProxy::new(local_node_id, table, metrics, preview_token);
-    let mut svc = http_proxy_service(&server.configuration, proxy);
-    for addr in bind_addrs {
-        svc.add_tcp(&addr);
+    ProxyServer {
+        bind_addrs,
+        inherited: Vec::new(),
+        proxy: ClusterProxy::new(local_node_id, table, metrics, preview_token),
     }
-    server.add_service(svc);
-    server.run_forever();
+    .run_forever()
+}
+
+/// A Pingora server for `proxy` on `bind_addrs`.
+pub struct ProxyServer {
+    pub bind_addrs: Vec<String>,
+    /// Listening sockets this process already holds, keyed by the entry of `bind_addrs`
+    /// they serve (from systemd socket activation). Pingora serves on these instead of
+    /// binding, so the sockets, and connections waiting on them, outlive an agent restart.
+    pub inherited: Vec<(String, std::net::TcpListener)>,
+    pub proxy: ClusterProxy,
+}
+
+impl ProxyServer {
+    /// Runs Pingora on the current thread (call from a dedicated `std::thread::spawn`).
+    pub fn run_forever(self) -> anyhow::Result<()> {
+        let mut conf =
+            ServerConf::new().ok_or_else(|| anyhow::anyhow!("default Pingora config failed"))?;
+        // On SIGTERM Pingora stops accepting and only exits after this grace period; the
+        // agent exits first, as soon as in-flight requests finish (see `InFlight`).
+        conf.grace_period_seconds = Some(120);
+        let mut opt = Opt::default();
+        if !self.inherited.is_empty() {
+            // Pingora only adopts existing sockets through its upgrade handoff, which
+            // receives them over a Unix socket at bootstrap. Hand them over from this process.
+            let sock = std::env::temp_dir()
+                .join(format!("cluster-pingora-{}.sock", std::process::id()))
+                .to_string_lossy()
+                .into_owned();
+            conf.upgrade_sock = sock.clone();
+            opt.upgrade = true;
+            let mut fds = Fds::new();
+            for (bind, listener) in self.inherited {
+                // Tokio needs non-blocking sockets: on a blocking one, an accept() with no
+                // connection waiting would park a Pingora worker thread for good.
+                listener.set_nonblocking(true)?;
+                fds.add(bind, listener.into_raw_fd());
+            }
+            std::thread::Builder::new()
+                .name("pingora-handoff".into())
+                .spawn(move || {
+                    if let Err(err) = fds.send_to_sock(sock.as_str()) {
+                        tracing::error!(error = %err, "failed to hand listening sockets to Pingora");
+                    }
+                    // Pingora received its own copies; close ours.
+                    let (_, raw) = fds.serialize();
+                    for fd in raw {
+                        // SAFETY: these descriptors came from `into_raw_fd` above and
+                        // nothing else in this process owns them.
+                        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                    }
+                })?;
+        }
+        let mut server = Server::new_with_opt_and_conf(opt, conf);
+        server.bootstrap();
+
+        let mut svc = http_proxy_service(&server.configuration, self.proxy);
+        for addr in self.bind_addrs {
+            svc.add_tcp(&addr);
+        }
+        server.add_service(svc);
+        server.run_forever();
+    }
 }
 
 #[cfg(test)]

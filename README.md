@@ -53,6 +53,10 @@ cluster remove ec2-1a
 cluster upgrade --binary /tmp/cluster --restart-service
 ```
 
+### Restarts without downtime
+
+Restarting or upgrading the agent doesn't drop traffic when the node runs `cluster-agent.socket` (`cluster join --print-systemd` prints it with the service). systemd then owns the proxy, admin and IAM broker listening sockets and keeps them open while the agent restarts, so new connections wait a second or two instead of being refused. Containers keep running across the restart, the proxy routes from the local snapshot before Postgres answers, and a stopping agent waits up to 30 seconds for in-flight requests to finish. Open WebSockets and event streams through that node reconnect.
+
 ## Admin UI
 
 Every node serves a read-only admin UI at `/ui` on its loopback admin port (`127.0.0.1:9443`). It shows nodes, services, live and recently ended instances, routes with blue/green weights and live Pingora metrics, deployments, cron jobs and runs, secret references and version digests, events, and a topology map from Cloudflare Tunnel through Pingora, routes, and services to instances, including `depends_on` links. A log viewer streams any instance's logs from whichever node runs it.
