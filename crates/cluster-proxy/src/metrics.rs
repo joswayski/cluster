@@ -1,6 +1,7 @@
 use chrono::Utc;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
@@ -29,11 +30,16 @@ pub struct RequestMetricEvent {
 pub struct RouteMetrics {
     stats: Mutex<HashMap<String, RouteStats>>,
     pending_events: Mutex<Vec<RequestMetricEvent>>,
+    record_events: AtomicBool,
 }
 
 impl RouteMetrics {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn enable_event_recording(&self) {
+        self.record_events.store(true, Ordering::Relaxed);
     }
 
     pub fn record(
@@ -59,7 +65,7 @@ impl RouteMetrics {
                 entry.max_latency_ms = latency_ms;
             }
         }
-        {
+        if self.record_events.load(Ordering::Relaxed) {
             let mut events = self.pending_events.lock().unwrap();
             if events.len() < 4096 {
                 events.push(RequestMetricEvent {
@@ -86,6 +92,7 @@ impl RouteMetrics {
 
     /// Optional background flusher to Axiom for Linkerd-style golden signals without sidecars.
     pub fn spawn_axiom_flusher(self: Arc<Self>, token: String, dataset: String) {
+        self.enable_event_recording();
         tokio::spawn(async move {
             let client = reqwest::Client::new();
             let url = format!("https://api.axiom.co/v1/datasets/{dataset}/ingest");
@@ -107,5 +114,24 @@ impl RouteMetrics {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_event_buffer_unless_enabled() {
+        let metrics = RouteMetrics::new();
+        metrics.record("node-1", "caper-api", "caper.chat/api", "i1", 200, 5);
+        assert_eq!(metrics.snapshot()["caper.chat/api"].requests, 1);
+        assert!(metrics.drain_events().is_empty());
+
+        metrics.enable_event_recording();
+        metrics.record("node-1", "caper-api", "caper.chat/api", "i1", 200, 7);
+        let events = metrics.drain_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].latency_ms, 7);
     }
 }

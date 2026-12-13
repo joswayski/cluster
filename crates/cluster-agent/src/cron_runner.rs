@@ -163,12 +163,18 @@ async fn execute_claimed_run(
 
     let start_result = tokio::time::timeout(start_deadline, async {
         runtime.pull_image(&job.image).await?;
-        let mut env = job.env.clone();
+        let services = store.list_services().await.unwrap_or_default();
+        let proxy_ip = runtime.internal_proxy_ip().unwrap_or(&vpc_ip);
+        let (extra_hosts, mut env) =
+            crate::reconciler::build_service_discovery(&services, proxy_ip);
         if !job.secret_refs.is_empty() {
             let resolved = secrets.resolve(&job.secret_refs).await?;
             for (k, v) in resolved.env {
                 env.insert(k, v);
             }
+        }
+        for (k, v) in &job.env {
+            env.insert(k.clone(), v.clone());
         }
         let spec = ContainerSpec {
             instance_id: format!("cron-{run_id}"),
@@ -181,7 +187,7 @@ async fn execute_claimed_run(
             memory_mb: job.memory_mb,
             cpu_weight: 100,
             scratch_dir: None,
-            extra_hosts: Vec::new(),
+            extra_hosts,
         };
         runtime.start_container(&spec).await
     })

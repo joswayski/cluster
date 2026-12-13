@@ -109,9 +109,12 @@ fn json_response(body: Bytes) -> Response {
     resp
 }
 
-/// Latest snapshot from this node's reconciler (at most ~1s old), straight from Postgres
-/// only when the node has not written its cache yet.
+/// Latest snapshot from this node's reconciler (in RAM, zero disk I/O), falling back
+/// to disk cache or Postgres only before the first reconcile tick completes.
 async fn current_snapshot(st: &AdminState) -> anyhow::Result<ClusterSnapshot> {
+    if let Some(snap) = st.agent.latest_snapshot() {
+        return Ok((*snap).clone());
+    }
     match st.agent.snapshot_cache.load() {
         Ok(Some(snap)) => Ok(snap),
         _ => st.agent.store.load_snapshot().await,

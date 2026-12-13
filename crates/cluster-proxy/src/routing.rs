@@ -117,28 +117,32 @@ impl RoutingTable {
                 });
         }
 
-        // Auto-register internal service-name routes (e.g. `Host: captures-api:8080`)
-        // so `depends_on` services resolve via `/etc/hosts` -> local Pingora with zero CoreDNS.
+        // Auto-register internal service-name routes (`<name>` and `<name>.cluster.internal`)
+        // so any container/worker resolves any HTTP service via `/etc/hosts` -> local Pingora
+        // with zero CoreDNS overhead.
         for svc in &snapshot.services {
             if svc.container_port.is_none() {
                 continue;
             }
-            let host = normalize_host(&svc.name);
+            let short_host = normalize_host(&svc.name);
+            let fqdn_host = format!("{short_host}.cluster.internal");
             let (blue_weight, green_weight) = match svc.active_slot {
                 Slot::Blue => (100, 0),
                 Slot::Green => (0, 100),
             };
-            routes_by_host.entry(host.clone()).or_insert_with(|| {
-                vec![CompiledRoute {
-                    host,
-                    path: "/".to_string(),
-                    match_type: MatchType::Prefix,
-                    service_name: svc.name.clone(),
-                    blue_weight,
-                    green_weight,
-                    preserve_host: true,
-                }]
-            });
+            for host in [short_host, fqdn_host] {
+                routes_by_host.entry(host.clone()).or_insert_with(|| {
+                    vec![CompiledRoute {
+                        host,
+                        path: "/".to_string(),
+                        match_type: MatchType::Prefix,
+                        service_name: svc.name.clone(),
+                        blue_weight,
+                        green_weight,
+                        preserve_host: true,
+                    }]
+                });
+            }
         }
 
         // Sort each host's routes so Exact matches come first, then longest Prefix.
@@ -606,12 +610,24 @@ mod tests {
         assert_eq!(web.service_name, "caper-web");
         assert_eq!(web.endpoint.instance_id, "web-1");
 
-        // Auto-register internal service-name route resolves without explicit route or CoreDNS
+        // Auto-register internal service-name routes (`<svc>` and `<svc>.cluster.internal`)
         let internal = table
             .select_backend("caper-api:8080", "/healthz", None, &ej, &empty)
             .unwrap();
         assert_eq!(internal.service_name, "caper-api");
         assert_eq!(internal.endpoint.instance_id, "api-local");
+
+        let fqdn = table
+            .select_backend(
+                "caper-api.cluster.internal:8080",
+                "/healthz",
+                None,
+                &ej,
+                &empty,
+            )
+            .unwrap();
+        assert_eq!(fqdn.service_name, "caper-api");
+        assert_eq!(fqdn.endpoint.instance_id, "api-local");
 
         // Spoofed X-Cluster-Slot: green on a blue-only service falls back to blue instead of 503
         let fallback = table

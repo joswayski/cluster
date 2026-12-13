@@ -9,9 +9,51 @@ use cluster_core::{
 use cluster_proxy::RoutingTable;
 use cluster_runtime::{ContainerRuntime, ContainerSpec};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tracing::{error, info, warn};
+
+/// Converts a service name like `caper-api` into an uppercase env identifier `CAPER_API`.
+fn service_env_ident(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Builds cluster-wide service discovery mappings for every HTTP service:
+/// - `/etc/hosts` entries for BOTH `<service>` and `<service>.cluster.internal` pointing to
+///   `proxy_ip` (the node-local `10.88.0.1` bridge IP on `OciRuntime`, immune to VPC IP changes).
+/// - Default env vars `CLUSTER_SERVICE_<UPPER_NAME>_URL=http://<service>.cluster.internal:8080`
+///   so any worker, cron job, or API can call any service without declaring `depends_on`.
+pub fn build_service_discovery(
+    services: &[Service],
+    proxy_ip: &str,
+) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut http_services: Vec<&Service> = services
+        .iter()
+        .filter(|s| s.container_port.is_some())
+        .collect();
+    http_services.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut extra_hosts = Vec::with_capacity(http_services.len() * 2);
+    let mut env_urls = BTreeMap::new();
+    for svc in http_services {
+        extra_hosts.push(format!("{}:{proxy_ip}", svc.name));
+        extra_hosts.push(format!("{}.cluster.internal:{proxy_ip}", svc.name));
+        env_urls.insert(
+            format!("CLUSTER_SERVICE_{}_URL", service_env_ident(&svc.name)),
+            format!("http://{}.cluster.internal:8080", svc.name),
+        );
+    }
+    (extra_hosts, env_urls)
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -62,6 +104,10 @@ pub struct Agent {
     pub snapshot_cache: LocalSnapshotCache,
     http: reqwest::Client,
     last_revision: Mutex<i64>,
+    last_snapshot: Mutex<Option<Arc<ClusterSnapshot>>>,
+    last_synced_hosts: Mutex<Vec<String>>,
+    last_orphan_sweep: Mutex<Option<Instant>>,
+    last_stale_node_check: Mutex<Option<Instant>>,
     instance_iam_tokens: Mutex<HashMap<String, String>>,
 }
 
@@ -77,6 +123,7 @@ impl Agent {
         let snapshot_cache = LocalSnapshotCache::new(&config.cache_path);
         // Hydrate proxy routing table from local disk cache immediately on boot
         // so traffic keeps flowing even if Postgres is temporarily unreachable.
+        let mut initial_snapshot = None;
         if let Ok(Some(cached)) = snapshot_cache.load() {
             let table = RoutingTable::from_snapshot(&cached, &config.node_id);
             routing_table.store(Arc::new(table));
@@ -84,6 +131,7 @@ impl Agent {
                 revision = cached.revision,
                 "hydrated routing table from local cache"
             );
+            initial_snapshot = Some(Arc::new(cached));
         }
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_millis(
@@ -101,8 +149,23 @@ impl Agent {
             snapshot_cache,
             http,
             last_revision: Mutex::new(-1),
+            last_snapshot: Mutex::new(initial_snapshot),
+            last_synced_hosts: Mutex::new(Vec::new()),
+            last_orphan_sweep: Mutex::new(None),
+            last_stale_node_check: Mutex::new(None),
             instance_iam_tokens: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns the most recently loaded in-memory snapshot without hitting disk or Postgres.
+    pub fn latest_snapshot(&self) -> Option<Arc<ClusterSnapshot>> {
+        self.last_snapshot.lock().unwrap().clone()
+    }
+
+    fn internal_proxy_ip(&self) -> &str {
+        self.runtime
+            .internal_proxy_ip()
+            .unwrap_or(&self.config.vpc_ip)
     }
 
     pub async fn register_node(&self) -> anyhow::Result<()> {
@@ -126,33 +189,43 @@ impl Agent {
     ///    rollout state machine, auto-rollback, and stale-node detection
     /// 3) Reconcile every local instance assigned to this node (start, probe, drain -> SIGTERM)
     pub async fn reconcile_once(&self) -> anyhow::Result<ClusterSnapshot> {
-        let snapshot = self.refresh_snapshot(true).await?;
+        let snapshot = self.refresh_snapshot(false).await?;
 
         let is_leader = self
             .store
             .try_acquire_lease("leader", &self.config.node_id, Duration::seconds(15))
             .await?;
 
-        if is_leader {
-            self.reconcile_as_leader(&snapshot).await?;
-        }
+        let leader_mutated = if is_leader {
+            self.reconcile_as_leader(&snapshot).await?
+        } else {
+            false
+        };
 
         // Reload snapshot if leader made scheduling changes so this node acts immediately.
-        let snapshot = if is_leader {
+        let snapshot = if leader_mutated {
             self.refresh_snapshot(false).await?
         } else {
             snapshot
         };
 
-        self.reconcile_local_instances(&snapshot).await?;
-        self.refresh_snapshot(false).await
+        let local_mutated = self.reconcile_local_instances(&snapshot).await?;
+        if local_mutated {
+            self.refresh_snapshot(false).await
+        } else {
+            Ok(snapshot)
+        }
     }
 
     pub async fn refresh_snapshot(&self, force: bool) -> anyhow::Result<ClusterSnapshot> {
         let rev = self.store.get_revision().await?;
         let last = *self.last_revision.lock().unwrap();
         if !force && rev == last {
+            if let Some(cached) = self.last_snapshot.lock().unwrap().clone() {
+                return Ok((*cached).clone());
+            }
             if let Ok(Some(cached)) = self.snapshot_cache.load() {
+                *self.last_snapshot.lock().unwrap() = Some(Arc::new(cached.clone()));
                 return Ok(cached);
             }
         }
@@ -162,6 +235,24 @@ impl Agent {
         if let Err(err) = self.snapshot_cache.save(&snapshot) {
             warn!(error = %err, "failed to save local snapshot cache");
         }
+
+        // Live-sync `/etc/hosts` inside already-running containers whenever the service list changes.
+        let (extra_hosts, _) =
+            build_service_discovery(&snapshot.services, self.internal_proxy_ip());
+        let hosts_changed = {
+            let mut prev = self.last_synced_hosts.lock().unwrap();
+            if *prev != extra_hosts {
+                *prev = extra_hosts.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if hosts_changed && let Err(err) = self.runtime.sync_hosts(&extra_hosts).await {
+            warn!(error = %err, "failed to sync /etc/hosts in running containers");
+        }
+
+        *self.last_snapshot.lock().unwrap() = Some(Arc::new(snapshot.clone()));
         *self.last_revision.lock().unwrap() = snapshot.revision;
         Ok(snapshot)
     }
@@ -223,11 +314,29 @@ impl Agent {
         self.runtime.prune_unused_images(&keep).await
     }
 
-    async fn reconcile_as_leader(&self, snapshot: &ClusterSnapshot) -> anyhow::Result<()> {
-        let offline = self
-            .store
-            .mark_stale_nodes_offline(Duration::seconds(20))
-            .await?;
+    async fn reconcile_as_leader(&self, snapshot: &ClusterSnapshot) -> anyhow::Result<bool> {
+        let mut mutated = false;
+
+        // Check for stale nodes every 5s (saves a Postgres write query on 4 out of 5 idle ticks
+        // while keeping stale detection well within the 20s timeout window).
+        let check_stale = {
+            let mut last = self.last_stale_node_check.lock().unwrap();
+            let due = last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+            if due {
+                *last = Some(Instant::now());
+            }
+            due
+        };
+        let offline = if check_stale {
+            self.store
+                .mark_stale_nodes_offline(Duration::seconds(20))
+                .await?
+        } else {
+            Vec::new()
+        };
+        if !offline.is_empty() {
+            mutated = true;
+        }
         for node_id in &offline {
             warn!(node = %node_id, "marked stale node offline");
             let _ = self
@@ -271,11 +380,12 @@ impl Agent {
                         None,
                     )
                     .await?;
+                mutated = true;
             }
         }
 
         if ready_nodes.is_empty() {
-            return Ok(());
+            return Ok(mutated);
         }
 
         // Count live instances per node for balanced placement.
@@ -289,44 +399,57 @@ impl Agent {
             }
         }
 
+        // Fetch all active deployments in ONE Postgres query instead of N per-service queries.
+        let active_deployments = self.store.list_active_deployments().await?;
+        let mut last_lease_check = Instant::now();
+
         for svc in &snapshot.services {
-            // Re-confirm leader lease before mutating each service so a stalled node
-            // never schedules duplicate replicas after another node takes over.
-            if !self
-                .store
-                .try_acquire_lease("leader", &self.config.node_id, Duration::seconds(15))
+            // Re-confirm leader lease mid-loop only if >5s elapsed since our last renewal
+            // (our lease TTL is 15s, so normal sub-10ms loops need 0 extra lease writes).
+            if last_lease_check.elapsed() >= std::time::Duration::from_secs(5) {
+                if !self
+                    .store
+                    .try_acquire_lease("leader", &self.config.node_id, Duration::seconds(15))
+                    .await?
+                {
+                    warn!(
+                        node = %self.config.node_id,
+                        service = %svc.name,
+                        "lost leader lease mid-reconcile; yielding immediately"
+                    );
+                    return Ok(mutated);
+                }
+                last_lease_check = Instant::now();
+            }
+            if self
+                .reconcile_service_as_leader(
+                    svc,
+                    active_deployments.get(&svc.name),
+                    snapshot,
+                    &ready_nodes,
+                    &node_status,
+                    &mut load_by_node,
+                )
                 .await?
             {
-                warn!(
-                    node = %self.config.node_id,
-                    service = %svc.name,
-                    "lost leader lease mid-reconcile; yielding immediately"
-                );
-                return Ok(());
+                mutated = true;
             }
-            self.reconcile_service_as_leader(
-                svc,
-                snapshot,
-                &ready_nodes,
-                &node_status,
-                &mut load_by_node,
-            )
-            .await?;
         }
 
-        Ok(())
+        Ok(mutated)
     }
 
     async fn reconcile_service_as_leader(
         &self,
         svc: &Service,
+        active_dep: Option<&cluster_core::Deployment>,
         snapshot: &ClusterSnapshot,
         ready_nodes: &[&Node],
         node_status: &HashMap<&str, NodeStatus>,
         load_by_node: &mut HashMap<String, usize>,
-    ) -> anyhow::Result<()> {
-        let active_dep = self.store.active_deployment(&svc.name).await?;
-        let target_slot = match (&active_dep, svc.strategy) {
+    ) -> anyhow::Result<bool> {
+        let mut mutated = false;
+        let target_slot = match (active_dep, svc.strategy) {
             (Some(dep), DeployStrategy::BlueGreen) => dep.target_slot,
             _ => svc.active_slot,
         };
@@ -338,7 +461,7 @@ impl Agent {
             .collect();
 
         // Check for automatic rollback on active deployments.
-        if let Some(dep) = &active_dep
+        if let Some(dep) = active_dep
             && dep.status == DeploymentStatus::InProgress
         {
             let recent_all = self.store.list_instances(Some(&svc.name), false).await?;
@@ -376,7 +499,7 @@ impl Agent {
                         json!({ "reason": reason, "previous_image": prev }),
                     )
                     .await;
-                return Ok(());
+                return Ok(true);
             }
         }
 
@@ -451,6 +574,7 @@ impl Agent {
                         updated_at: Utc::now(),
                     };
                     self.store.insert_instance(&inst).await?;
+                    mutated = true;
                     *existing_nodes_for_svc
                         .entry(chosen_node.clone())
                         .or_default() += 1;
@@ -461,7 +585,7 @@ impl Agent {
         }
 
         // 2. Blue-green: once all replicas on the inactive target_slot are Healthy, mark AwaitingCutover.
-        if let Some(dep) = &active_dep
+        if let Some(dep) = active_dep
             && svc.strategy == DeployStrategy::BlueGreen
             && target_slot != svc.active_slot
         {
@@ -469,6 +593,7 @@ impl Agent {
                 self.store
                     .update_deployment_status(dep.id, DeploymentStatus::AwaitingCutover, None, None)
                     .await?;
+                mutated = true;
                 let _ = self
                     .store
                     .record_event(
@@ -488,7 +613,7 @@ impl Agent {
                     .await;
             }
             // Do NOT drain active_slot while awaiting cutover!
-            return Ok(());
+            return Ok(mutated);
         }
 
         // 3. Drain outdated, excess, or draining-node instances ONLY when enough healthy replacements exist.
@@ -516,6 +641,7 @@ impl Agent {
                 .take(drainable.max(usize::from(svc.replicas == 0)))
             {
                 self.store.start_instance_drain(&inst.id).await?;
+                mutated = true;
                 info!(service = %svc.name, instance = %inst.id, "started sequential drain for outdated instance");
             }
         } else if desired_healthy_count > svc.replicas {
@@ -527,11 +653,12 @@ impl Agent {
                 .take(excess)
             {
                 self.store.start_instance_drain(&inst.id).await?;
+                mutated = true;
             }
         }
 
         // 4. Mark active rolling deployment succeeded once desired replicas are healthy and no outdated remain.
-        if let Some(dep) = &active_dep
+        if let Some(dep) = active_dep
             && dep.status == DeploymentStatus::InProgress
             && desired_healthy_count >= svc.replicas
             && all_live.iter().all(|i| {
@@ -543,6 +670,7 @@ impl Agent {
             self.store
                 .update_deployment_status(dep.id, DeploymentStatus::Succeeded, None, None)
                 .await?;
+            mutated = true;
             let _ = self
                 .store
                 .record_event(
@@ -556,10 +684,10 @@ impl Agent {
                 .await;
         }
 
-        Ok(())
+        Ok(mutated)
     }
 
-    async fn reconcile_local_instances(&self, snapshot: &ClusterSnapshot) -> anyhow::Result<()> {
+    async fn reconcile_local_instances(&self, snapshot: &ClusterSnapshot) -> anyhow::Result<bool> {
         let services_by_name: HashMap<&str, &Service> = snapshot
             .services
             .iter()
@@ -575,6 +703,8 @@ impl Agent {
             .filter_map(|i| i.container_id.clone())
             .collect();
 
+        let mut mutated = false;
+        let mut instance_ended = false;
         for inst in snapshot
             .instances
             .iter()
@@ -586,37 +716,56 @@ impl Agent {
 
             match inst.status {
                 InstanceStatus::Starting => {
-                    if let Some(cid) = self.reconcile_starting_instance(svc, inst).await? {
+                    mutated = true;
+                    if let Some(cid) = self
+                        .reconcile_starting_instance(svc, inst, &snapshot.services)
+                        .await?
+                    {
                         live_cids.insert(cid);
                     } else if let Some(cid) = &inst.container_id {
                         live_cids.remove(cid);
+                        instance_ended = true;
                     }
                 }
                 InstanceStatus::Healthy => {
-                    if !self.reconcile_healthy_instance(inst).await?
-                        && let Some(cid) = &inst.container_id
-                    {
-                        live_cids.remove(cid);
+                    if !self.reconcile_healthy_instance(inst).await? {
+                        mutated = true;
+                        instance_ended = true;
+                        if let Some(cid) = &inst.container_id {
+                            live_cids.remove(cid);
+                        }
                     }
                 }
                 InstanceStatus::Draining => {
-                    if self.reconcile_draining_instance(svc, inst).await?
-                        && let Some(cid) = &inst.container_id
-                    {
-                        live_cids.remove(cid);
+                    if self.reconcile_draining_instance(svc, inst).await? {
+                        mutated = true;
+                        instance_ended = true;
+                        if let Some(cid) = &inst.container_id {
+                            live_cids.remove(cid);
+                        }
                     }
                 }
                 InstanceStatus::Stopped | InstanceStatus::Failed => {}
             }
         }
 
-        // Sweep any stopped/orphaned local containers (e.g. left over from a crash or agent restart).
-        if let Ok(pruned) = self.runtime.cleanup_orphans(&live_cids).await
+        // Sweep stopped/orphaned local containers on boot, whenever an instance exits, or every 30s
+        // (avoids forking `runc list` every second on idle nodes).
+        let should_sweep = instance_ended || {
+            let mut last = self.last_orphan_sweep.lock().unwrap();
+            let due = last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
+            if due {
+                *last = Some(Instant::now());
+            }
+            due
+        };
+        if should_sweep
+            && let Ok(pruned) = self.runtime.cleanup_orphans(&live_cids).await
             && pruned > 0
         {
             info!(pruned, "cleaned up orphaned/stopped local containers");
         }
-        Ok(())
+        Ok(mutated)
     }
 
     /// Reconciles a `Starting` instance. Returns `Some(container_id)` if the container
@@ -625,6 +774,7 @@ impl Agent {
         &self,
         svc: &Service,
         inst: &Instance,
+        all_services: &[Service],
     ) -> anyhow::Result<Option<String>> {
         // Step A: Start container if not created yet.
         let (container_id, host_port) = match &inst.container_id {
@@ -644,9 +794,11 @@ impl Agent {
                     return Ok(None);
                 }
 
-                // Resolve secrets first, then apply explicit `svc.env` overrides so
-                // manifest flags (e.g. AUTH_ENABLED=false) always win over wildcard secrets.
-                let mut env = std::collections::BTreeMap::new();
+                // Auto-inject cluster-wide service discovery defaults first (`CLUSTER_SERVICE_<NAME>_URL`
+                // and `/etc/hosts` entries for every HTTP service), then secrets, then explicit `svc.env`
+                // overrides so secrets and manifest flags always win.
+                let (extra_hosts, mut env) =
+                    build_service_discovery(all_services, self.internal_proxy_ip());
                 if !svc.secret_refs.is_empty() {
                     match self.secrets.resolve(&svc.secret_refs).await {
                         Ok(resolved) => {
@@ -701,12 +853,6 @@ impl Agent {
                 let scratch_dir = svc
                     .scratch_mb
                     .map(|_| format!("{}/{}", self.config.scratch_root, inst.id));
-
-                let extra_hosts: Vec<String> = svc
-                    .depends_on
-                    .iter()
-                    .map(|dep| format!("{dep}:{}", self.config.vpc_ip))
-                    .collect();
 
                 let spec = ContainerSpec {
                     instance_id: inst.id.clone(),
@@ -940,4 +1086,68 @@ fn choose_node(
             (svc_count, total_load, n.id.as_str())
         })
         .map(|n| n.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cluster_core::{DeployStrategy, Slot};
+
+    fn dummy_service(name: &str, container_port: Option<i32>) -> Service {
+        let now = Utc::now();
+        Service {
+            name: name.to_string(),
+            image: "ghcr.io/example/app:latest".to_string(),
+            previous_image: None,
+            replicas: 1,
+            strategy: DeployStrategy::Rolling,
+            active_slot: Slot::Blue,
+            container_port,
+            health_path: None,
+            drain_seconds: 10,
+            deploy_timeout_seconds: 60,
+            spread_across_nodes: true,
+            cpu_weight: 100,
+            memory_mb: 256,
+            scratch_mb: None,
+            iam_role_arn: None,
+            depends_on: vec![],
+            command: vec![],
+            env: BTreeMap::new(),
+            secret_refs: vec![],
+            secrets_digest: String::new(),
+            config_hash: "h".to_string(),
+            desired_generation: 1,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn builds_cluster_internal_hosts_and_env_urls_for_http_services_only() {
+        let services = vec![
+            dummy_service("caper-api", Some(8080)),
+            dummy_service("bg-worker", None),
+            dummy_service("captures-api", Some(3000)),
+        ];
+        let (hosts, env) = build_service_discovery(&services, "10.88.0.1");
+        assert_eq!(
+            hosts,
+            vec![
+                "caper-api:10.88.0.1",
+                "caper-api.cluster.internal:10.88.0.1",
+                "captures-api:10.88.0.1",
+                "captures-api.cluster.internal:10.88.0.1",
+            ]
+        );
+        assert_eq!(
+            env.get("CLUSTER_SERVICE_CAPER_API_URL").map(String::as_str),
+            Some("http://caper-api.cluster.internal:8080")
+        );
+        assert_eq!(
+            env.get("CLUSTER_SERVICE_CAPTURES_API_URL")
+                .map(String::as_str),
+            Some("http://captures-api.cluster.internal:8080")
+        );
+        assert!(!env.contains_key("CLUSTER_SERVICE_BG_WORKER_URL"));
+    }
 }

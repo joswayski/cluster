@@ -768,6 +768,85 @@ impl OciRuntime {
         }
         serde_json::from_slice(&out.stdout).ok()
     }
+
+    /// Zero-fork fast path for `inspect_container`: reads runc's `state.json` directly
+    /// and verifies the init PID in `/proc/<pid>/stat` (including start-time check to
+    /// rule out PID reuse). Returns `true` only when the container is definitely running;
+    /// callers fall back to `runc state` otherwise.
+    fn is_running_fast(&self, container_id: &str) -> bool {
+        let state_path = self.runc_root.join(container_id).join("state.json");
+        let Ok(raw) = fs::read_to_string(&state_path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let Some(pid) = val.get("init_process_pid").and_then(|v| v.as_i64()) else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        let expected_start = val.get("init_process_start").and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        });
+
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        // Format: `<pid> (<comm>) <state> <ppid> ... <starttime (field 22)> ...`
+        // Split after the last `)` so spaces/parens inside `comm` cannot confuse field indices.
+        let Some((_, rest)) = stat.rsplit_once(") ") else {
+            return false;
+        };
+        let mut fields = rest.split_ascii_whitespace();
+        let Some(state) = fields.next() else {
+            return false;
+        };
+        if matches!(state, "Z" | "X" | "x") {
+            return false;
+        }
+        if let Some(exp) = expected_start {
+            // Field 3 is `state` (index 0); field 22 is `starttime` (19 fields after `state`).
+            if fields.nth(18) != Some(exp.as_str()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn format_hosts_file(container_ip: &str, container_id: &str, extra_hosts: &[String]) -> String {
+    let mut body =
+        format!("127.0.0.1\tlocalhost\n::1\tlocalhost\n{container_ip}\t{container_id}\n");
+    for extra in extra_hosts {
+        if let Some((name, ip)) = extra.split_once(':') {
+            body.push_str(&format!("{ip}\t{name}\n"));
+        }
+    }
+    body
+}
+
+/// Reads at most the final `max_bytes` from a log file without loading the entire file into RAM.
+/// Returns `(tail_text, file_end_offset)`.
+fn read_log_tail(path: &Path, max_bytes: u64) -> anyhow::Result<(String, u64)> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let truncated = len > max_bytes;
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf)?;
+    let end_pos = start + buf.len() as u64;
+    let mut slice: &[u8] = &buf;
+    if truncated && let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+        slice = &slice[nl + 1..];
+    }
+    Ok((String::from_utf8_lossy(slice).into_owned(), end_pos))
 }
 
 #[async_trait]
@@ -853,15 +932,9 @@ impl ContainerRuntime for OciRuntime {
             }
         };
 
-        // Write `/etc/hosts` (with CoreDNS-free `depends_on` mappings) and `/etc/resolv.conf`.
+        // Write `/etc/hosts` (with CoreDNS-free cluster.internal service mappings) and `/etc/resolv.conf`.
         let hosts_path = dir.join("hosts");
-        let mut hosts_body =
-            format!("127.0.0.1\tlocalhost\n::1\tlocalhost\n{container_ip}\t{container_id}\n");
-        for extra in &spec.extra_hosts {
-            if let Some((name, ip)) = extra.split_once(':') {
-                hosts_body.push_str(&format!("{ip}\t{name}\n"));
-            }
-        }
+        let hosts_body = format_hosts_file(&container_ip, &container_id, &spec.extra_hosts);
         fs::write(&hosts_path, hosts_body)?;
 
         let resolv_path = dir.join("resolv.conf");
@@ -1142,15 +1215,21 @@ impl ContainerRuntime for OciRuntime {
             .and_then(|s| serde_json::from_str(&s).ok());
         let host_port = meta.as_ref().and_then(|m| m.host_port);
 
-        let state = self.runc_state(container_id).await;
-        let running = state
-            .as_ref()
-            .and_then(|s| s.get("status"))
-            .and_then(|v| v.as_str())
-            == Some("running");
+        // Fast path: read runc's `state.json` + `/proc/<pid>/stat` with zero subprocess forks.
+        // Fall back to `runc state` only when the container isn't obviously alive.
+        let running = if self.is_running_fast(container_id) {
+            true
+        } else {
+            let state = self.runc_state(container_id).await;
+            state
+                .as_ref()
+                .and_then(|s| s.get("status"))
+                .and_then(|v| v.as_str())
+                == Some("running")
+        };
 
         let mut oom_killed = false;
-        if let Some(m) = &meta {
+        if !running && let Some(m) = &meta {
             let events_path = format!("/sys/fs/cgroup{}/memory.events", m.cgroup_path);
             if let Ok(events) = fs::read_to_string(&events_path) {
                 for line in events.lines() {
@@ -1163,12 +1242,12 @@ impl ContainerRuntime for OciRuntime {
             }
         }
 
-        let recorded_exit = fs::read_to_string(dir.join("exit_code"))
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok());
         let exit_code = if running {
             None
         } else {
+            let recorded_exit = fs::read_to_string(dir.join("exit_code"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
             Some(recorded_exit.unwrap_or(1))
         };
 
@@ -1243,7 +1322,12 @@ impl ContainerRuntime for OciRuntime {
         if !log_path.exists() {
             return Ok(String::new());
         }
-        let content = tokio::fs::read_to_string(&log_path).await?;
+        // Bound reads to the last 256 KiB so long-lived chatty containers never OOM the agent.
+        let max_bytes = (lines as u64)
+            .saturating_mul(1024)
+            .clamp(64 * 1024, 512 * 1024);
+        let (content, _) =
+            tokio::task::spawn_blocking(move || read_log_tail(&log_path, max_bytes)).await??;
         let all: Vec<&str> = content.lines().collect();
         let start = all.len().saturating_sub(lines);
         Ok(all[start..].join("\n"))
@@ -1258,11 +1342,15 @@ impl ContainerRuntime for OciRuntime {
         let log_path = self.container_dir(container_id).join("app.log");
         let (tx, rx) = tokio::sync::mpsc::channel::<anyhow::Result<Bytes>>(64);
         tokio::spawn(async move {
-            let Ok(mut file) = File::open(&log_path) else {
+            let max_bytes = (tail as u64)
+                .saturating_mul(1024)
+                .clamp(64 * 1024, 512 * 1024);
+            let path_clone = log_path.clone();
+            let Ok(Ok((raw, mut pos))) =
+                tokio::task::spawn_blocking(move || read_log_tail(&path_clone, max_bytes)).await
+            else {
                 return;
             };
-            let mut raw = String::new();
-            let _ = file.read_to_string(&mut raw);
             let lines: Vec<&str> = raw.lines().collect();
             let start = lines.len().saturating_sub(tail);
             if start < lines.len() {
@@ -1274,7 +1362,6 @@ impl ContainerRuntime for OciRuntime {
             if !follow {
                 return;
             }
-            let mut pos = file.seek(SeekFrom::End(0)).unwrap_or(0);
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 let Ok(mut f) = tokio::fs::File::open(&log_path).await else {
@@ -1422,6 +1509,42 @@ impl ContainerRuntime for OciRuntime {
             }
         }
         Ok(removed)
+    }
+
+    fn internal_proxy_ip(&self) -> Option<&str> {
+        Some(BRIDGE_GW)
+    }
+
+    async fn sync_hosts(&self, extra_hosts: &[String]) -> anyhow::Result<()> {
+        let containers_dir = self.root_dir.join("containers");
+        let Ok(entries) = fs::read_dir(&containers_dir) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let meta_path = dir.join("meta.json");
+            let hosts_path = dir.join("hosts");
+            if !meta_path.exists() || !hosts_path.exists() {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_str::<ContainerMeta>(&raw) else {
+                continue;
+            };
+            let body = format_hosts_file(&meta.container_ip, &meta.container_id, extra_hosts);
+            // Write in-place (same inode) so the container's bind-mounted `/etc/hosts` updates live.
+            if let Ok(mut f) = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&hosts_path)
+            {
+                use std::io::Write;
+                let _ = f.write_all(body.as_bytes());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1816,6 +1939,26 @@ mod tests {
         apply_oci_layer(&tar_path, &rootfs).unwrap();
         assert!(!rootfs.join("app/old.txt").exists());
         assert!(rootfs.join("app/keep.txt").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_log_tail_bounds_large_files_on_line_boundary() {
+        let tmp = std::env::temp_dir().join(format!("oci-log-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("app.log");
+        let mut content = String::new();
+        for i in 0..500 {
+            content.push_str(&format!("line-{i:04}-payload-0123456789\n"));
+        }
+        fs::write(&path, &content).unwrap();
+
+        let (tail, end_pos) = read_log_tail(&path, 128).unwrap();
+        assert_eq!(end_pos, content.len() as u64);
+        assert!(tail.len() <= 128);
+        assert!(tail.ends_with("line-0499-payload-0123456789\n"));
+        // Dropped partial first line cleanly
+        assert!(tail.lines().all(|l| l.starts_with("line-")));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

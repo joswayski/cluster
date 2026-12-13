@@ -77,6 +77,16 @@ pub trait ContainerRuntime: Send + Sync {
     ) -> anyhow::Result<usize> {
         Ok(0)
     }
+    /// Fixed node-local bridge IP containers should use to reach local Pingora
+    /// (immune to EC2 private VPC IP changes across node replacements).
+    fn internal_proxy_ip(&self) -> Option<&str> {
+        None
+    }
+    /// Updates `/etc/hosts` inside already-running containers in-place when services change,
+    /// so new services resolve immediately with zero container restarts.
+    async fn sync_hosts(&self, _extra_hosts: &[String]) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 pub use bollard_impl::BollardRuntime;

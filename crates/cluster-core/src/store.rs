@@ -310,12 +310,27 @@ impl Store {
     }
 
     pub async fn heartbeat_node(&self, id: &str) -> anyhow::Result<()> {
-        sqlx::query(
-            "UPDATE nodes SET last_heartbeat_at = now(), status = CASE WHEN status = 'offline' THEN 'ready' ELSE status END WHERE id = $1",
+        let prev_status: Option<String> = sqlx::query_scalar(
+            r#"
+            WITH prev AS (
+                SELECT status FROM nodes WHERE id = $1
+            ), upd AS (
+                UPDATE nodes
+                SET last_heartbeat_at = now(),
+                    status = CASE WHEN status = 'offline' THEN 'ready' ELSE status END
+                WHERE id = $1
+            )
+            SELECT status FROM prev
+            "#,
         )
         .bind(id)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
+        if prev_status.as_deref() == Some("offline") {
+            let mut tx = self.pool.begin().await?;
+            Self::bump_revision(&mut tx).await?;
+            tx.commit().await?;
+        }
         Ok(())
     }
 
@@ -324,18 +339,18 @@ impl Store {
         stale_after: Duration,
     ) -> anyhow::Result<Vec<String>> {
         let stale_ms = stale_after.num_milliseconds().max(1);
-        let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "UPDATE nodes SET status = 'offline' WHERE status = 'ready' AND last_heartbeat_at < now() - ($1::bigint * interval '1 millisecond') RETURNING id",
         )
         .bind(stale_ms)
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await?;
         let ids: Vec<String> = rows.into_iter().map(|r| r.get("id")).collect();
         if !ids.is_empty() {
+            let mut tx = self.pool.begin().await?;
             Self::bump_revision(&mut tx).await?;
+            tx.commit().await?;
         }
-        tx.commit().await?;
         Ok(ids)
     }
 
@@ -1060,6 +1075,28 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         row.map(row_to_deployment).transpose()
+    }
+
+    /// Fetches the latest active deployment for every service in a single Postgres query.
+    pub async fn list_active_deployments(
+        &self,
+    ) -> anyhow::Result<std::collections::HashMap<String, Deployment>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT ON (service_name) *
+            FROM deployments
+            WHERE status IN ('in_progress', 'awaiting_cutover')
+            ORDER BY service_name, created_at DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut map = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let dep = row_to_deployment(row)?;
+            map.insert(dep.service_name.clone(), dep);
+        }
+        Ok(map)
     }
 
     pub async fn update_deployment_status(
