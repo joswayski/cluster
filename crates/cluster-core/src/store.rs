@@ -11,6 +11,55 @@ use serde_json::Value;
 use sqlx::{AssertSqlSafe, Executor, PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
 use std::collections::BTreeMap;
 
+// Explicit column lists for every row mapper. Through PgBouncer, prepared statements are
+// shared by query text, so a `SELECT *` prepared before a migration added a column keeps
+// failing with "cached plan must not change result type" until the server connection is
+// recycled. Naming the columns keeps each statement's result type fixed across migrations.
+macro_rules! service_cols {
+    () => {
+        "name, image, replicas, strategy, active_slot, container_port, health_path, \
+         drain_seconds, deploy_timeout_seconds, spread_across_nodes, cpu_weight, memory_mb, \
+         scratch_mb, iam_role_arn, depends_on, command, env_json, secret_refs, secrets_digest, \
+         config_hash, desired_generation, previous_image, previous_spec, updated_at"
+    };
+}
+macro_rules! instance_cols {
+    () => {
+        "id, service_name, node_id, slot, generation, image, config_hash, secrets_digest, \
+         host_port, container_id, status, exit_reason, exit_code, log_tail, drain_started_at, \
+         started_at, updated_at"
+    };
+}
+macro_rules! route_cols {
+    () => {
+        "id, host, path, match_type, service_name, blue_weight, green_weight, preserve_host"
+    };
+}
+macro_rules! deployment_cols {
+    () => {
+        "id, service_name, from_image, to_image, strategy, target_slot, generation, status, \
+         failure_reason, failure_log_tail, created_at, finished_at"
+    };
+}
+macro_rules! cron_job_cols {
+    () => {
+        "name, schedule, timezone, image, command, env_json, secret_refs, iam_role_arn, \
+         memory_mb, concurrency_policy, missed_policy, starting_deadline_seconds, \
+         start_timeout_seconds, max_runtime_seconds, suspended, last_scheduled_at, updated_at"
+    };
+}
+macro_rules! cron_run_cols {
+    () => {
+        "id, cron_job_name, scheduled_at, node_id, container_id, status, exit_code, log_tail, \
+         started_at, finished_at"
+    };
+}
+macro_rules! event_cols {
+    () => {
+        "id, kind, service_name, node_id, instance_id, message, metadata, created_at"
+    };
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: PgPool,
@@ -579,12 +628,16 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         // Lock the row so concurrent applies/deploys/secret syncs serialize instead of
         // computing the next generation from the same stale read.
-        let existing = sqlx::query("SELECT * FROM services WHERE name = $1 FOR UPDATE")
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(row_to_service)
-            .transpose()?;
+        let existing = sqlx::query(concat!(
+            "SELECT ",
+            service_cols!(),
+            " FROM services WHERE name = $1 FOR UPDATE"
+        ))
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(row_to_service)
+        .transpose()?;
 
         let (prev_image, secrets_digest, prev_hash, prev_gen, active_slot) = match &existing {
             Some(svc) => (
@@ -790,26 +843,38 @@ impl Store {
         }
 
         Self::bump_revision(&mut tx).await?;
-        let svc_row = sqlx::query("SELECT * FROM services WHERE name = $1")
-            .bind(name)
-            .fetch_one(&mut *tx)
-            .await?;
+        let svc_row = sqlx::query(concat!(
+            "SELECT ",
+            service_cols!(),
+            " FROM services WHERE name = $1"
+        ))
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok((row_to_service(svc_row)?, changed))
     }
 
     pub async fn get_service(&self, name: &str) -> anyhow::Result<Option<Service>> {
-        let row = sqlx::query("SELECT * FROM services WHERE name = $1")
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            service_cols!(),
+            " FROM services WHERE name = $1"
+        ))
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
         row.map(row_to_service).transpose()
     }
 
     pub async fn list_services(&self) -> anyhow::Result<Vec<Service>> {
-        let rows = sqlx::query("SELECT * FROM services ORDER BY name")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            service_cols!(),
+            " FROM services ORDER BY name"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter().map(row_to_service).collect()
     }
 
@@ -820,11 +885,15 @@ impl Store {
         strategy_override: Option<DeployStrategy>,
     ) -> anyhow::Result<Deployment> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query("SELECT * FROM services WHERE name = $1 FOR UPDATE")
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| anyhow!("service '{name}' not found"))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            service_cols!(),
+            " FROM services WHERE name = $1 FOR UPDATE"
+        ))
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow!("service '{name}' not found"))?;
         let svc = row_to_service(row)?;
         let strategy = strategy_override.unwrap_or(svc.strategy);
         let next_gen = svc.desired_generation + 1;
@@ -871,11 +940,11 @@ impl Store {
 
         Self::supersede_active_deployments(&mut tx, name).await?;
         let dep_row = sqlx::query(
-            r#"
+            concat!(r#"
             INSERT INTO deployments (service_name, from_image, to_image, strategy, target_slot, generation, status)
             VALUES ($1, $2, $3, $4, $5, $6, 'in_progress')
-            RETURNING *
-            "#,
+            RETURNING "#, deployment_cols!(), r#"
+            "#),
         )
         .bind(name)
         .bind(&svc.image)
@@ -930,10 +999,14 @@ impl Store {
         new_secrets_digest: &str,
     ) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query("SELECT * FROM services WHERE name = $1 FOR UPDATE")
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            service_cols!(),
+            " FROM services WHERE name = $1 FOR UPDATE"
+        ))
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(row) = row else {
             return Ok(false);
         };
@@ -1071,11 +1144,15 @@ impl Store {
         log_tail: Option<&str>,
     ) -> anyhow::Result<String> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query("SELECT * FROM services WHERE name = $1 FOR UPDATE")
-            .bind(name)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| anyhow!("service '{name}' not found"))?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            service_cols!(),
+            " FROM services WHERE name = $1 FOR UPDATE"
+        ))
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow!("service '{name}' not found"))?;
         let previous_spec: Option<Value> = row.try_get("previous_spec").unwrap_or(None);
         let svc = row_to_service(row)?;
         // Restore the whole runtime config the service had before its last change. Rows
@@ -1196,9 +1273,13 @@ impl Store {
     }
 
     pub async fn list_routes(&self) -> anyhow::Result<Vec<Route>> {
-        let rows = sqlx::query("SELECT * FROM routes ORDER BY host, path")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            route_cols!(),
+            " FROM routes ORDER BY host, path"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter().map(row_to_route).collect()
     }
 
@@ -1348,17 +1429,19 @@ impl Store {
         service_name: &str,
         generation: i64,
     ) -> anyhow::Result<Option<Instance>> {
-        let row = sqlx::query(
+        let row = sqlx::query(concat!(
             r#"
-            SELECT * FROM instances
+            SELECT "#,
+            instance_cols!(),
+            r#" FROM instances
             WHERE service_name = $1
               AND generation = $2
               AND status = 'failed'
               AND exit_reason IS DISTINCT FROM 'node_offline'
             ORDER BY updated_at
             LIMIT 1
-            "#,
-        )
+            "#
+        ))
         .bind(service_name)
         .bind(generation)
         .fetch_optional(&self.pool)
@@ -1373,24 +1456,24 @@ impl Store {
     ) -> anyhow::Result<Vec<Instance>> {
         let rows = match (service_name, live_only) {
             (Some(svc), true) => {
-                sqlx::query("SELECT * FROM instances WHERE service_name = $1 AND status IN ('starting', 'healthy', 'draining') ORDER BY started_at DESC")
+                sqlx::query(concat!("SELECT ", instance_cols!(), " FROM instances WHERE service_name = $1 AND status IN ('starting', 'healthy', 'draining') ORDER BY started_at DESC"))
                     .bind(svc)
                     .fetch_all(&self.pool)
                     .await?
             }
             (Some(svc), false) => {
-                sqlx::query("SELECT * FROM instances WHERE service_name = $1 ORDER BY started_at DESC LIMIT 50")
+                sqlx::query(concat!("SELECT ", instance_cols!(), " FROM instances WHERE service_name = $1 ORDER BY started_at DESC LIMIT 50"))
                     .bind(svc)
                     .fetch_all(&self.pool)
                     .await?
             }
             (None, true) => {
-                sqlx::query("SELECT * FROM instances WHERE status IN ('starting', 'healthy', 'draining') ORDER BY service_name, started_at DESC")
+                sqlx::query(concat!("SELECT ", instance_cols!(), " FROM instances WHERE status IN ('starting', 'healthy', 'draining') ORDER BY service_name, started_at DESC"))
                     .fetch_all(&self.pool)
                     .await?
             }
             (None, false) => {
-                sqlx::query("SELECT * FROM instances ORDER BY started_at DESC LIMIT 200")
+                sqlx::query(concat!("SELECT ", instance_cols!(), " FROM instances ORDER BY started_at DESC LIMIT 200"))
                     .fetch_all(&self.pool)
                     .await?
             }
@@ -1405,9 +1488,11 @@ impl Store {
         service_name: &str,
         limit: i64,
     ) -> anyhow::Result<Vec<Deployment>> {
-        let rows = sqlx::query(
-            "SELECT * FROM deployments WHERE service_name = $1 ORDER BY created_at DESC LIMIT $2",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            deployment_cols!(),
+            " FROM deployments WHERE service_name = $1 ORDER BY created_at DESC LIMIT $2"
+        ))
         .bind(service_name)
         .bind(limit)
         .fetch_all(&self.pool)
@@ -1420,7 +1505,7 @@ impl Store {
         service_name: &str,
     ) -> anyhow::Result<Option<Deployment>> {
         let row = sqlx::query(
-            "SELECT * FROM deployments WHERE service_name = $1 AND status IN ('in_progress', 'awaiting_cutover') ORDER BY created_at DESC LIMIT 1",
+            concat!("SELECT ", deployment_cols!(), " FROM deployments WHERE service_name = $1 AND status IN ('in_progress', 'awaiting_cutover') ORDER BY created_at DESC LIMIT 1"),
         )
         .bind(service_name)
         .fetch_optional(&self.pool)
@@ -1539,17 +1624,25 @@ impl Store {
     }
 
     pub async fn list_cron_jobs(&self) -> anyhow::Result<Vec<CronJob>> {
-        let rows = sqlx::query("SELECT * FROM cron_jobs ORDER BY name")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            cron_job_cols!(),
+            " FROM cron_jobs ORDER BY name"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter().map(row_to_cron_job).collect()
     }
 
     pub async fn get_cron_job(&self, name: &str) -> anyhow::Result<Option<CronJob>> {
-        let row = sqlx::query("SELECT * FROM cron_jobs WHERE name = $1")
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            cron_job_cols!(),
+            " FROM cron_jobs WHERE name = $1"
+        ))
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
         row.map(row_to_cron_job).transpose()
     }
 
@@ -1609,14 +1702,16 @@ impl Store {
                 return Ok(None);
             }
         }
-        let row = sqlx::query(
+        let row = sqlx::query(concat!(
             r#"
             INSERT INTO cron_runs (cron_job_name, scheduled_at, node_id, status)
             VALUES ($1, $2, $3, 'starting')
             ON CONFLICT (cron_job_name, scheduled_at) DO NOTHING
-            RETURNING *
-            "#,
-        )
+            RETURNING "#,
+            cron_run_cols!(),
+            r#"
+            "#
+        ))
         .bind(cron_job_name)
         .bind(scheduled_at)
         .bind(node_id)
@@ -1637,7 +1732,7 @@ impl Store {
 
     pub async fn active_cron_runs(&self, cron_job_name: &str) -> anyhow::Result<Vec<CronRun>> {
         let rows = sqlx::query(
-            "SELECT * FROM cron_runs WHERE cron_job_name = $1 AND status IN ('starting', 'running') ORDER BY started_at DESC",
+            concat!("SELECT ", cron_run_cols!(), " FROM cron_runs WHERE cron_job_name = $1 AND status IN ('starting', 'running') ORDER BY started_at DESC"),
         )
         .bind(cron_job_name)
         .fetch_all(&self.pool)
@@ -1647,9 +1742,11 @@ impl Store {
 
     /// Every `starting` or `running` cron run across all jobs and nodes.
     pub async fn list_all_active_cron_runs(&self) -> anyhow::Result<Vec<CronRun>> {
-        let rows = sqlx::query(
-            "SELECT * FROM cron_runs WHERE status IN ('starting', 'running') ORDER BY started_at",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            cron_run_cols!(),
+            " FROM cron_runs WHERE status IN ('starting', 'running') ORDER BY started_at"
+        ))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(row_to_cron_run).collect()
@@ -1718,17 +1815,25 @@ impl Store {
     ) -> anyhow::Result<Vec<CronRun>> {
         let rows = match cron_job_name {
             Some(name) => {
-                sqlx::query("SELECT * FROM cron_runs WHERE cron_job_name = $1 ORDER BY started_at DESC LIMIT $2")
-                    .bind(name)
-                    .bind(limit)
-                    .fetch_all(&self.pool)
-                    .await?
+                sqlx::query(concat!(
+                    "SELECT ",
+                    cron_run_cols!(),
+                    " FROM cron_runs WHERE cron_job_name = $1 ORDER BY started_at DESC LIMIT $2"
+                ))
+                .bind(name)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
             }
             None => {
-                sqlx::query("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT $1")
-                    .bind(limit)
-                    .fetch_all(&self.pool)
-                    .await?
+                sqlx::query(concat!(
+                    "SELECT ",
+                    cron_run_cols!(),
+                    " FROM cron_runs ORDER BY started_at DESC LIMIT $1"
+                ))
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
             }
         };
         rows.into_iter().map(row_to_cron_run).collect()
@@ -1765,20 +1870,24 @@ impl Store {
         limit: i64,
     ) -> anyhow::Result<Vec<ClusterEvent>> {
         let rows = match service_name {
-            Some(svc) => {
-                sqlx::query(
-                    "SELECT * FROM events WHERE service_name = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
-                )
-                .bind(svc)
+            Some(svc) => sqlx::query(concat!(
+                "SELECT ",
+                event_cols!(),
+                " FROM events WHERE service_name = $1 ORDER BY created_at DESC, id DESC LIMIT $2"
+            ))
+            .bind(svc)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?,
+            None => {
+                sqlx::query(concat!(
+                    "SELECT ",
+                    event_cols!(),
+                    " FROM events ORDER BY created_at DESC, id DESC LIMIT $1"
+                ))
                 .bind(limit)
                 .fetch_all(&self.pool)
                 .await?
-            }
-            None => {
-                sqlx::query("SELECT * FROM events ORDER BY created_at DESC, id DESC LIMIT $1")
-                    .bind(limit)
-                    .fetch_all(&self.pool)
-                    .await?
             }
         };
         Ok(rows
@@ -1870,10 +1979,14 @@ impl Store {
     }
 
     pub async fn get_instance(&self, id: &str) -> anyhow::Result<Option<Instance>> {
-        let row = sqlx::query("SELECT * FROM instances WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            instance_cols!(),
+            " FROM instances WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
         row.map(row_to_instance).transpose()
     }
 

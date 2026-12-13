@@ -926,3 +926,49 @@ drain_seconds = 0
     assert_eq!(web[0].image, "ecr/web:v1");
     assert_eq!(web[0].status, InstanceStatus::Healthy);
 }
+
+#[tokio::test]
+async fn added_column_does_not_break_prepared_statements() {
+    // A migration that adds a column must not fail queries prepared before it. Through
+    // PgBouncer such a failure repeats until the server connection is recycled.
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        eprintln!("skipping Postgres e2e test (set TEST_DATABASE_URL to run)");
+        return;
+    };
+    let _db = DB_LOCK.lock().await;
+    let store = Store::connect_with_options(&url, Some("added_column_test"), 1)
+        .await
+        .unwrap();
+    sqlx::query("DROP SCHEMA added_column_test CASCADE")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let store = Store::connect_with_options(&url, Some("added_column_test"), 1)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let manifest = ClusterManifest::parse_toml(
+        "[services.web]\nimage = \"ecr/web:v1\"\nreplicas = 1\nport = 3000\n",
+    )
+    .unwrap();
+    let spec = &manifest.services["web"];
+    store.apply_service("web", spec).await.unwrap();
+    store.list_instances(None, true).await.unwrap();
+    for table in ["services", "instances", "deployments"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} ADD COLUMN added_later int"
+        )))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    // `apply_service` reads the service row inside a transaction, where sqlx cannot retry.
+    let applied = store.apply_service("web", spec).await;
+    let listed = store.list_instances(None, true).await;
+    sqlx::query("DROP SCHEMA added_column_test CASCADE")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    applied.unwrap();
+    listed.unwrap();
+}
