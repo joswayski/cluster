@@ -858,3 +858,66 @@ drain_seconds = 0
     tick(&[&agent], 2).await;
     assert_eq!(live(&store, "worker").await.len(), 1);
 }
+
+#[tokio::test]
+async fn rollback_after_superseded_blue_green_keeps_live_slot() {
+    let Some((_db, store)) = setup_test_store().await else {
+        eprintln!("skipping Postgres e2e test (set TEST_DATABASE_URL to run)");
+        return;
+    };
+    let rt = Arc::new(MemoryRuntime::new());
+    let secrets = Arc::new(MemorySecretsProvider::new());
+    let agent = make_agent("node-1", "10.0.1.10", store.clone(), rt, secrets, 0);
+    agent.register_node().await.unwrap();
+    let manifest = ClusterManifest::parse_toml(
+        r#"
+[services.web]
+image = "ecr/web:v1"
+replicas = 1
+strategy = "blue-green"
+port = 3000
+drain_seconds = 0
+"#,
+    )
+    .unwrap();
+    store
+        .apply_service("web", &manifest.services["web"])
+        .await
+        .unwrap();
+    tick(&[&agent], 3).await;
+    let blue = live(&store, "web").await.remove(0);
+
+    // v2 waits for cutover on green and is then replaced by v3 before anyone promotes it.
+    store
+        .deploy_service_image("web", "ecr/web:v2", None)
+        .await
+        .unwrap();
+    tick(&[&agent], 3).await;
+    assert_eq!(
+        store
+            .active_deployment("web")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        DeploymentStatus::AwaitingCutover
+    );
+    store
+        .deploy_service_image("web", "ecr/web:v3", None)
+        .await
+        .unwrap();
+
+    // v2 never served traffic, so rolling v3 back must return to the live v1, not push v2
+    // into the live blue slot without a cutover.
+    let prev = store
+        .rollback_service("web", Some("manual_rollback"), None)
+        .await
+        .unwrap();
+    assert_eq!(prev, "ecr/web:v1");
+    tick(&[&agent], 4).await;
+    let web = live(&store, "web").await;
+    assert_eq!(web.len(), 1, "{web:?}");
+    assert_eq!(web[0].id, blue.id, "the live v1 instance must be kept");
+    assert_eq!(web[0].image, "ecr/web:v1");
+    assert_eq!(web[0].status, InstanceStatus::Healthy);
+}

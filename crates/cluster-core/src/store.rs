@@ -306,6 +306,31 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a blue-green deployment is still waiting to be promoted onto an inactive
+    /// slot. Its config never served traffic, so a deployment replacing it must keep the
+    /// live slot's config as the rollback target instead of recording the unpromoted one.
+    async fn has_unpromoted_blue_green(
+        tx: &mut Transaction<'_, Postgres>,
+        service_name: &str,
+        active_slot: Slot,
+    ) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM deployments
+                WHERE service_name = $1
+                  AND status IN ('in_progress', 'awaiting_cutover')
+                  AND strategy = 'blue-green'
+                  AND target_slot <> $2
+            )
+            "#,
+        )
+        .bind(service_name)
+        .bind(active_slot.as_str())
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
     /// Atomically acquires or renews a short-lived lease row (e.g. `leader`).
     /// Uses Postgres' own `now()` clock so node clock skew can never cause split-brain.
     /// Works identically with 1, 2, or N nodes without Raft quorum.
@@ -599,9 +624,16 @@ impl Store {
             prev_gen
         };
 
-        let previous_image = if changed { prev_image.clone() } else { None };
+        // `None` keeps the stored rollback target (see the COALESCE below).
+        let record_previous =
+            changed && !Self::has_unpromoted_blue_green(&mut tx, name, active_slot).await?;
+        let previous_image = if record_previous {
+            prev_image.clone()
+        } else {
+            None
+        };
         let previous_spec = match &existing {
-            Some(svc) if changed => Some(serde_json::to_value(svc.runtime_spec())?),
+            Some(svc) if record_previous => Some(serde_json::to_value(svc.runtime_spec())?),
             _ => None,
         };
 
@@ -811,12 +843,13 @@ impl Store {
             svc.cpu_weight,
             svc.scratch_mb,
         );
+        let keep_previous = Self::has_unpromoted_blue_green(&mut tx, name, svc.active_slot).await?;
 
         sqlx::query(
             r#"
             UPDATE services
-            SET previous_image = image,
-                previous_spec = $6,
+            SET previous_image = CASE WHEN $7 THEN previous_image ELSE image END,
+                previous_spec = CASE WHEN $7 THEN previous_spec ELSE $6 END,
                 image = $2,
                 strategy = $3,
                 config_hash = $4,
@@ -831,6 +864,7 @@ impl Store {
         .bind(&new_hash)
         .bind(next_gen)
         .bind(serde_json::to_value(svc.runtime_spec())?)
+        .bind(keep_previous)
         .execute(&mut *tx)
         .await?;
 
