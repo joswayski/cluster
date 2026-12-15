@@ -265,7 +265,7 @@ impl LocalIamBroker {
             access_key_id: c.access_key_id().to_string(),
             secret_access_key: c.secret_access_key().to_string(),
             token: c.session_token().to_string(),
-            expiration: exp_dt.to_rfc3339(),
+            expiration: ecs_expiration(exp_dt),
         };
 
         if let Some(entry) = self.grants.lock().unwrap().get_mut(token) {
@@ -274,6 +274,12 @@ impl LocalIamBroker {
 
         Ok(payload)
     }
+}
+
+/// The AWS Rust SDK rejects RFC 3339 offsets such as `+00:00` in container credentials,
+/// so the expiry must end in `Z` like the ECS agent's.
+fn ecs_expiration(expiration: DateTime<Utc>) -> String {
+    expiration.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 async fn handle_credentials(
@@ -317,5 +323,15 @@ mod tests {
         assert!(!raw.contains(&tok_a));
         assert!(raw.contains(&tok_b));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credential_expiration_parses_in_the_aws_rust_sdk() {
+        use aws_sdk_sts::primitives::{DateTime as SdkDateTime, DateTimeFormat};
+        let expiration = DateTime::from_timestamp(1_797_312_730, 0).unwrap();
+        let formatted = ecs_expiration(expiration);
+        let parsed = SdkDateTime::from_str(&formatted, DateTimeFormat::DateTime)
+            .unwrap_or_else(|err| panic!("{formatted}: {err}"));
+        assert_eq!(parsed.secs(), 1_797_312_730);
     }
 }
